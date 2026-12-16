@@ -1,5 +1,6 @@
 # Copy to .dev.vars and replace these local-only placeholders.
 ADMIN_KEY="replace-with-a-random-admin-key"
+# Optional bootstrap/fallback gateway key; admin-managed D1 keys work without it.
 GATEWAY_KEY="replace-with-a-random-gateway-key"
 OPENAI_API_KEY="replace-with-your-provider-key"
 # Optional encrypted provider keys: base64 of 32 cryptographically random bytes.

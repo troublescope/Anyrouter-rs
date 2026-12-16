@@ -68,6 +68,9 @@ mod tests {
         assert!(HTML.len() <= MAX_BYTES, "{} bytes", HTML.len());
         assert!(HTML.contains("type=\"password\""));
         assert!(HTML.contains("authorization: 'Bearer ' + adminKey"));
+        assert!(HTML.contains("Gateway keys"));
+        assert!(HTML.contains("/admin/gateway-keys"));
+        assert!(!HTML.contains("localStorage") && !HTML.contains("sessionStorage"));
         // No external fetch of any kind, and no inline HTML injection of API data.
         assert!(!HTML.contains("http://") && !HTML.contains("https://"));
         assert!(!HTML.contains("innerHTML"));

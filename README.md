@@ -19,7 +19,7 @@ translates protocols when necessary, and tries ordered fallbacks before output.
 | `POST /v1/webfetch` | Firecrawl scrape |
 | `POST /v1/websearch` | Tavily → Brave → Firecrawl search |
 | `/admin/*` | JSON configuration management, provider test and model discovery |
-| `GET /admin/ui` | Public static provider-key page; no auth, no D1/KV access |
+| `GET /admin/ui` | Public static admin page for provider and gateway keys; no auth, no D1/KV access on load |
 | `GET /health` | Public liveness check |
 | `GET /agent-setup/:agent` | Public client setup snippets |
 | `GET /skills/anyrouter-webfetch` | Public installable skill text; `/SKILL.md` also works |
@@ -70,16 +70,23 @@ seed **remote** configuration:
 npx wrangler kv key put config --binding CONFIG --remote --path config.local.json
 ```
 
-For the first deployment, create a protected JSON file outside the project with
-`ADMIN_KEY`, `GATEWAY_KEY`, and the provider secret names referenced by your config.
-Each value is the actual credential. Deploy code and secrets together:
+For the first deployment, supply `ADMIN_KEY` and the provider secrets your config
+references; to manage gateway client keys from the admin API/UI you do not need
+to set `GATEWAY_KEY` or run `wrangler secret put` for each client key. If you use
+admin-managed encrypted provider keys, also supply `ENCRYPTION_KEY`. Create a
+protected JSON file outside the project with those values (each value is the
+actual credential) and deploy code and secrets together:
 
 ```sh
 npm run deploy -- --secrets-file /absolute/path/to/secrets.json
 ```
 
-Later deployments use `npm run deploy`. For rotations, use interactive
-`npx wrangler secret put NAME` (this immediately deploys a new version).
+Alternatively bootstrap with only `ADMIN_KEY` and `ENCRYPTION_KEY` via `wrangler`,
+then create gateway client keys in `/admin/ui` or through
+`POST /admin/gateway-keys`. `GATEWAY_KEY` remains an optional bootstrap/fallback
+secret: when set, its config policy still authenticates; when unset, D1 gateway
+keys alone are sufficient. Later deployments use `npm run deploy`. For rotations,
+use interactive `npx wrangler secret put NAME` (this immediately deploys a new version).
 Optional web tools need `FIRECRAWL_API_KEY`, `TAVILY_API_KEY`, and/or `BRAVE_API_KEY`.
 Firecrawl is required for scraping and for the final search fallback.
 
@@ -254,12 +261,15 @@ provider-key store below.
 
 ## Admin API
 
-Use Bearer `ADMIN_KEY`. CRUD collections are `providers`, nested
-`providers/:id/keys`, and `gateway-keys`:
+Use Bearer `ADMIN_KEY`. Config CRUD collections are `providers`, nested
+`providers/:id/keys`, and `gateway-policies` (the gateway key policy entries in
+KV config):
 
 - `GET /admin/providers` or `/admin/providers/:id`
 - `POST /admin/providers` to create
 - `PUT` / `PATCH` / `DELETE /admin/providers/:id` to change/remove
+- `GET /admin/gateway-policies` or `/admin/gateway-policies/:id`;
+  `PUT` / `PATCH` / `DELETE` to manage policy entries in KV config
 - `GET /admin/aliases` / `/admin/combos`; `PUT` / `DELETE` their `/:name`
 - `GET /admin/combo-strategies` / `/admin/combo-strategies/:name`;
   `PUT` / `DELETE` `/admin/combo-strategies/:name` (deleting a combo also
@@ -268,6 +278,43 @@ Use Bearer `ADMIN_KEY`. CRUD collections are `providers`, nested
 - `POST /admin/providers/:id/test` with `{}`
 - `POST /admin/providers/:id/sync-models` with
   `{"only_free":false,"exclude":[]}`
+
+### Admin-managed gateway client keys
+
+Client gateway keys live in D1 (`migrations/0002_gateway_keys.sql`) and are
+managed independently of KV config and `wrangler secret put`:
+
+- `POST /admin/gateway-keys` with `{"label":"client","policy":"main","expires_at":null}`
+  creates an enabled key and returns `201` with the plaintext `key` **once**.
+  `expires_at` is optional and accepts null, epoch seconds/milliseconds, or an
+  ISO-8601 timestamp. `policy` must name an existing `gateway_keys[].id` policy
+  in config (it supplies `rate_limit`, `allowed_models`, and `token_saver`).
+- `GET /admin/gateway-keys` lists `id`, `label`, `prefix`, `policy`, `enabled`,
+  `expires_at`, and `created_at`; it never returns the hash or plaintext.
+- `PATCH /admin/gateway-keys/:id` toggles `enabled` and/or changes `policy` or
+  `expires_at` (send `null` to clear expiry).
+- `DELETE /admin/gateway-keys/:id` revokes the key by deleting its row.
+- `POST /admin/gateway-keys/:id/rotate` replaces the hash and returns a new
+  plaintext `key` once; the old key stops working immediately on purged isolates.
+
+Keys are generated server-side with a CSPRNG (`ar-` + 32 random bytes base64url).
+D1 stores only the SHA-256 hex hash and an 8-character display prefix, never the
+plaintext. Labels use the provider-key identifier rules and there is a 100-key
+cap. The plaintext is shown only in the create/rotate response and can never be
+retrieved again; copy it immediately. Existing gateways must apply migration
+`0002` before using these routes.
+
+Incoming gateway credentials are checked against configured env bindings first
+(constant-time), then against D1 by key hash. A D1 key must be enabled, unexpired,
+and linked to an enabled config policy. Lookups are cached in isolate memory for
+45 seconds (invalid/unknown hashes for a short negative TTL) so warm requests do
+not query D1 and no per-request writes occur. Admin PATCH/DELETE/rotate purge the
+cache immediately on the serving isolate; other isolates keep a cached decision
+until the 45-second TTL expires, so revocation is bounded by that TTL rather
+than instantaneous globally. D1 failures return a generic `503`; missing, invalid,
+disabled, expired, and revoked credentials all return the same `401`. The
+`GATEWAY_KEY` env binding is optional: if set it still works as a bootstrap or
+fallback, and if unset D1 keys alone are enough.
 
 GET responses carry `x-config-version`. Send that value on mutations to reject
 stale versions in the serving isolate. Admin collection reads include secret
@@ -364,8 +411,13 @@ and is sent only to the configured upstream; use trusted provider URLs and keep
 
 `GET /admin/ui` serves one static HTML page (a Rust `include_str!` constant, inline
 vanilla JS, no framework, no build step, no third-party asset) for adding,
-listing, enabling/disabling, and deleting provider keys through the existing
-`/admin/*` endpoints. It has no other features: no usage dashboard, no billing.
+listing, enabling/disabling, and deleting provider keys, and for creating,
+listing, toggling, and revoking admin-managed gateway client keys. Gateway key
+creation uses a policy dropdown loaded from config, an optional expiry field,
+and a one-time reveal box with a Copy button; the reveal lives only in page
+memory/DOM, is never written to storage or the URL, and is cleared on
+navigation, reload, Lock, or a new create. It has no other features: no usage
+dashboard, no billing.
 
 **Auth model.** The page is public and contains no secrets, so it loads without a
 credential. The operator types `ADMIN_KEY` into a password field; the value lives
@@ -499,9 +551,9 @@ heartbeat behavior. It requires no live secrets.
 
 This is a backend port of the core gateway flow, not full feature parity with the
 TypeScript reference at `7ae81451ccf7a4c4f33e692a4b854c551540b607`.
-There is no usage or billing dashboard (the only UI is the static provider-key page
-at `/admin/ui`), no D1 usage/billing ledger (D1 stores only encrypted provider
-keys), MCP, proxy transport, or
+There is no usage or billing dashboard (the only UI is the static provider/gateway
+key page at `/admin/ui`), no D1 usage/billing ledger (D1 stores only encrypted
+provider keys and gateway key hashes), MCP, proxy transport, or
 weighted/fastest/cheapest routing (combo strategies are `ordered` and
 `round_robin` only). Embeddings and images are `openai_compat` pass-through
 only, with no translation or streaming. The dedicated `xingchi`, `jarvis`,

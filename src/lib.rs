@@ -3,6 +3,7 @@ pub mod admin_ui;
 pub mod auth;
 pub mod config;
 pub mod error;
+pub mod gateway_keys;
 pub mod limiter;
 #[cfg(target_arch = "wasm32")]
 mod provider_keys;

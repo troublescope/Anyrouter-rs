@@ -53,6 +53,13 @@ pub fn read(c: &Config, parts: &[&str]) -> Result<Value> {
             .and_then(|p| p.keys.iter().find(|k| k.id == *kid))
             .map(public)
             .ok_or_else(|| ApiError::new(404, "Key not found")),
+        ["gateway-policies"] => Ok(public(&c.gateway_keys)),
+        ["gateway-policies", id] => c
+            .gateway_keys
+            .iter()
+            .find(|k| k.id == *id)
+            .map(public)
+            .ok_or_else(|| ApiError::new(404, "Policy not found")),
         ["gateway-keys"] => Ok(public(&c.gateway_keys)),
         ["gateway-keys", id] => c
             .gateway_keys
@@ -158,6 +165,20 @@ pub fn mutate(current: &Config, method: &str, parts: &[&str], value: Value) -> R
                 &k.id
             })?;
         }
+        ["gateway-policies"] => update(
+            &mut c.gateway_keys,
+            None,
+            method,
+            value,
+            |k: &GatewayKey| &k.id,
+        )?,
+        ["gateway-policies", id] => update(
+            &mut c.gateway_keys,
+            Some(id),
+            method,
+            value,
+            |k: &GatewayKey| &k.id,
+        )?,
         ["gateway-keys"] => update(
             &mut c.gateway_keys,
             None,

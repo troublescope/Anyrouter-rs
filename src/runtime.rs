@@ -2,6 +2,7 @@ use crate::{
     admin, admin_ui, auth,
     config::{self, Config, GatewayKey, Provider, ProviderType},
     error::{ApiError, Result as ApiResult},
+    gateway_keys,
     limiter::{self, BodyPermit},
     provider_keys,
     providers::{self, transport},
@@ -114,18 +115,26 @@ async fn authenticate(req: &Request, env: &Env, c: &Config) -> ApiResult<Gateway
     let a = h(req, "authorization");
     let x = h(req, "x-api-key");
     let supplied = auth::credential(a.as_deref(), x.as_deref())?;
-    let mut found = None;
     for key in &c.gateway_keys {
         if !key.enabled {
             continue;
         }
-        if let Ok(s) = transport::secret(env, &key.secret) {
-            if auth::constant_eq(supplied, &s) {
-                found = Some(key.clone());
-            }
+        if let Ok(s) = transport::secret(env, &key.secret)
+            && auth::constant_eq(supplied, &s)
+        {
+            return Ok(key.clone());
         }
     }
-    found.ok_or_else(|| ApiError::new(401, "Invalid gateway API key"))
+    if let Some(key) = gateway_keys::authenticate(env, supplied, c).await? {
+        return Ok(key);
+    }
+    Err(ApiError::new(401, "Invalid gateway API key"))
+}
+fn gateway_key_id(raw: &str) -> ApiResult<i64> {
+    raw.parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| ApiError::new(404, "Gateway key not found"))
 }
 async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
     let path = req.path();
@@ -1012,7 +1021,13 @@ async fn admin_api(mut req: Request, env: &Env, c: Rc<Config>) -> ApiResult<Resp
         .collect();
     let method = req.method().to_string();
     if req.method() == Method::Get {
-        let value = if let ["providers", id, "keys", rest @ ..] = parts.as_slice() {
+        let value = if parts.first().copied() == Some("gateway-keys") {
+            match parts.as_slice() {
+                ["gateway-keys"] => gateway_keys::list(env).await?,
+                ["gateway-keys", id] => gateway_keys::get(env, gateway_key_id(id)?).await?,
+                _ => return Err(ApiError::new(404, "Admin route not found")),
+            }
+        } else if let ["providers", id, "keys", rest @ ..] = parts.as_slice() {
             let p = c
                 .providers
                 .iter()
@@ -1058,6 +1073,36 @@ async fn admin_api(mut req: Request, env: &Env, c: Rc<Config>) -> ApiResult<Resp
     } else {
         serde_json::from_str(&body).map_err(|_| ApiError::new(400, "Invalid JSON"))?
     };
+    if parts.first().copied() == Some("gateway-keys") {
+        let (status, value) = match parts.as_slice() {
+            ["gateway-keys"] if method == "POST" => {
+                (201, gateway_keys::create(env, &c, &value).await?)
+            }
+            ["gateway-keys", id] if method == "PATCH" => {
+                let id = gateway_key_id(id)?;
+                (200, gateway_keys::patch(env, &c, id, &value).await?)
+            }
+            ["gateway-keys", id] if method == "DELETE" => {
+                let id = gateway_key_id(id)?;
+                (200, gateway_keys::delete(env, id).await?)
+            }
+            ["gateway-keys", id, "rotate"] if method == "POST" => {
+                let id = gateway_key_id(id)?;
+                (200, gateway_keys::rotate(env, id).await?)
+            }
+            ["gateway-keys"] => return Err(ApiError::new(405, "Use POST on gateway keys")),
+            ["gateway-keys", _] => {
+                return Err(ApiError::new(
+                    405,
+                    "Use PATCH, DELETE or POST rotate on a gateway key",
+                ));
+            }
+            _ => return Err(ApiError::new(404, "Admin route not found")),
+        };
+        let mut r = json_response(&value)?;
+        r = r.with_status(status);
+        return Ok(r);
+    }
     if let ["providers", id, "keys", rest @ ..] = parts.as_slice() {
         let p = c
             .providers

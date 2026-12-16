@@ -2,8 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { resolve } from 'node:path';
-import { readFileSync } from 'node:fs';
-import { webcrypto } from 'node:crypto';
+import { readFileSync, readdirSync } from 'node:fs';
+import { webcrypto, createHash } from 'node:crypto';
 
 const mock = `
 const frame = v => 'data: ' + JSON.stringify(v) + '\\n\\n';
@@ -95,8 +95,11 @@ const config = {
 // exec() splits on newlines here, so run each statement with prepare() instead.
 const d1For = async mf => {
   const d1 = await mf.getD1Database('DB');
-  const sql = readFileSync(resolve('migrations/0001_provider_keys.sql'), 'utf8');
-  for (const statement of sql.split(';').map(s => s.trim()).filter(Boolean)) await d1.prepare(statement).run();
+  const dir = resolve('migrations');
+  for (const file of readdirSync(dir).filter(name => name.endsWith('.sql')).sort()) {
+    const sql = readFileSync(resolve(dir, file), 'utf8');
+    for (const statement of sql.split(';').map(s => s.trim()).filter(Boolean)) await d1.prepare(statement).run();
+  }
   return d1;
 };
 
@@ -246,6 +249,79 @@ test('WASM gateway in workerd', async t => {
     const exported=await call('/admin/export',undefined,{authorization:'Bearer admin-test'});const backup=await exported.json();assert.ok(backup.config_version>=Number(version));
     const restored=await call('/admin/import',backup,{authorization:'Bearer admin-test'});assert.equal(restored.status,200);await restored.text();
     const sync=await call('/admin/providers/new/sync-models',{}, {authorization:'Bearer admin-test'});assert.equal(sync.status,200);assert.equal((await sync.json()).models,1);
+  });
+  await t.test('admin gateway client keys: show once, policy, lifecycle, D1 hash-only',async()=>{
+    const headers={authorization:'Bearer admin-test','content-type':'application/json'};
+    const admin=(method,path,body)=>mf.dispatchFetch(`https://gateway.example${path}`,{method,headers,body:body===undefined?undefined:JSON.stringify(body)});
+    const gateway=(key,path='/v1/models')=>mf.dispatchFetch(`https://gateway.example${path}`,{headers:{authorization:'Bearer '+key}});
+    // Admin endpoints reject missing/gateway credentials before touching D1.
+    for (const [method,path,body] of [['GET','/admin/gateway-keys',undefined],['POST','/admin/gateway-keys',{label:'denied',policy:'g'}],['PATCH','/admin/gateway-keys/1',{enabled:false}],['DELETE','/admin/gateway-keys/1',undefined],['POST','/admin/gateway-keys/1/rotate',{}]]) {
+      for (const auth of [undefined,'Bearer gateway-test']) {
+        const denied=await mf.dispatchFetch(`https://gateway.example${path}`,{method,headers:{...(auth?{authorization:auth}:{}),'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
+        assert.equal(denied.status,401,`${method} ${path}`);
+        const text=await denied.text();assert.ok(!text.includes('admin-test'));
+      }
+    }
+    // GATEWAY_KEY env fallback still authenticates.
+    const fallback=await mf.dispatchFetch('https://gateway.example/v1/models',{headers:{authorization:'Bearer gateway-test'}});assert.equal(fallback.status,200);await fallback.text();
+    const created=await admin('POST','/admin/gateway-keys',{label:'client-a',policy:'g'});
+    assert.equal(created.status,201);const body=await created.json();
+    const key=body.key;assert.match(key,/^ar-[A-Za-z0-9_-]{43}$/);
+    assert.equal(body.label,'client-a');assert.equal(body.policy,'g');assert.equal(body.prefix,key.slice(0,8));assert.equal(body.enabled,true);assert.equal(body.expires_at,null);
+    assert.ok(!JSON.stringify(body).includes('key_hash'));
+    const listed=await admin('GET','/admin/gateway-keys');assert.equal(listed.status,200);const list=await listed.json();
+    const row=list.find(item=>item.label==='client-a');assert.ok(row);assert.equal(row.prefix,key.slice(0,8));assert.equal(row.policy,'g');
+    assert.ok(!('key_hash' in row));assert.ok(!JSON.stringify(list).includes(key));assert.ok(!JSON.stringify(list).includes('key_hash'));
+    const single=await admin('GET',`/admin/gateway-keys/${body.id}`);assert.equal(single.status,200);assert.ok(!(await single.text()).includes(key));
+    const models=await gateway(key);assert.equal(models.status,200);const modelData=await models.json();assert.ok(modelData.data.some(m=>m.id==='good/m'));
+    const stored=(await d1.prepare('SELECT * FROM gateway_keys WHERE label = ?').bind('client-a').all()).results;
+    assert.equal(stored.length,1);
+    assert.equal(stored[0].key_hash,createHash('sha256').update(key).digest('hex'));
+    assert.equal(stored[0].prefix,key.slice(0,8));
+    const tables=(await d1.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").all()).results;
+    let dump='';
+    for (const table of tables) {
+      const rows=await d1.prepare(`SELECT * FROM "${table.name.replaceAll('"','""')}"`).all();
+      dump+=JSON.stringify(rows.results);
+    }
+    assert.ok(tables.some(table=>table.name==='gateway_keys'));
+    assert.ok(!dump.includes(key));assert.ok(!JSON.stringify(stored).includes(key));
+    // Validation and duplicate labels do not echo secrets.
+    const dup=await admin('POST','/admin/gateway-keys',{label:'client-a',policy:'g'});assert.equal(dup.status,409);assert.ok(!(await dup.text()).includes(key));
+    const badPolicy=await admin('POST','/admin/gateway-keys',{label:'client-bad',policy:'missing'});assert.equal(badPolicy.status,400);await badPolicy.text();
+    const badLabel=await admin('POST','/admin/gateway-keys',{label:'bad label',policy:'g'});assert.equal(badLabel.status,400);await badLabel.text();
+    // Policy from config applies to the D1 key.
+    const limited=await admin('POST','/admin/gateway-keys',{label:'client-limited',policy:'limited'});assert.equal(limited.status,201);const limitedBody=await limited.json();
+    const limitedModels=await gateway(limitedBody.key);assert.equal(limitedModels.status,200);const limitedData=await limitedModels.json();
+    assert.ok(limitedData.data.some(m=>m.id==='good/m'));
+    assert.ok(!limitedData.data.some(m=>m.id==='good/emb'||m.id==='claude/m'));
+    // Disable takes effect immediately on this isolate (cache purged).
+    const disabled=await admin('PATCH',`/admin/gateway-keys/${body.id}`,{enabled:false});assert.equal(disabled.status,200);assert.equal((await disabled.json()).enabled,false);
+    const denied=await gateway(key);assert.equal(denied.status,401);const deniedBody=await denied.json();assert.equal(deniedBody.error.message,'Invalid gateway API key');
+    const enabled=await admin('PATCH',`/admin/gateway-keys/${body.id}`,{enabled:true});assert.equal(enabled.status,200);assert.equal((await gateway(key)).status,200);
+    // Expiry can be created in the past or patched; active key authenticates first.
+    const expired=await admin('POST','/admin/gateway-keys',{label:'client-expired',policy:'g',expires_at:Date.now()-1000});assert.equal(expired.status,201);const expiredBody=await expired.json();
+    assert.equal(typeof expiredBody.expires_at,'number');assert.equal((await gateway(expiredBody.key)).status,401);
+    const future=await admin('POST','/admin/gateway-keys',{label:'client-future',policy:'g',expires_at:new Date(Date.now()+60000).toISOString()});assert.equal(future.status,201);const futureBody=await future.json();
+    assert.equal((await gateway(futureBody.key)).status,200);
+    const nowExpired=await admin('PATCH',`/admin/gateway-keys/${futureBody.id}`,{expires_at:Date.now()-1});assert.equal(nowExpired.status,200);assert.equal((await gateway(futureBody.key)).status,401);
+    const cleared=await admin('PATCH',`/admin/gateway-keys/${futureBody.id}`,{expires_at:null});assert.equal(cleared.status,200);assert.equal((await gateway(futureBody.key)).status,200);
+    // Revoke after a warm cached lookup must be immediate.
+    assert.equal((await gateway(key)).status,200);
+    const revoked=await admin('DELETE',`/admin/gateway-keys/${body.id}`);assert.equal(revoked.status,200);
+    assert.equal((await gateway(key)).status,401);
+    const gone=await admin('GET',`/admin/gateway-keys/${body.id}`);assert.equal(gone.status,404);await gone.text();
+    // Rotate replaces the hash and purges the old cached key.
+    const created2=await admin('POST','/admin/gateway-keys',{label:'client-rotate',policy:'g'});assert.equal(created2.status,201);const oldKey=(await created2.json());
+    assert.equal((await gateway(oldKey.key)).status,200);
+    const rotated=await admin('POST',`/admin/gateway-keys/${oldKey.id}/rotate`,{});assert.equal(rotated.status,200);const rotatedBody=await rotated.json();
+    assert.match(rotatedBody.key,/^ar-[A-Za-z0-9_-]{43}$/);assert.notEqual(rotatedBody.key,oldKey.key);assert.equal(rotatedBody.prefix,rotatedBody.key.slice(0,8));
+    assert.equal((await gateway(oldKey.key)).status,401);assert.equal((await gateway(rotatedBody.key)).status,200);
+    // Error bodies never leak the issued key or admin secret.
+    for (const [path,method,data] of [[`/admin/gateway-keys/${oldKey.id}`,'PATCH',{policy:'missing'}],['/admin/gateway-keys','POST',{label:'client-rotate',policy:'g'}]]) {
+      const response=await admin(method,path,data);const text=await response.text();assert.ok(!text.includes(rotatedBody.key)&&!text.includes('admin-test'));
+      assert.ok(response.status===400||response.status===409);
+    }
   });
   await t.test('encrypted provider keys, masking, binding fallback and admin auth',async()=>{
     const headers={authorization:'Bearer admin-test'};
@@ -412,6 +488,25 @@ test('WASM gateway in workerd', async t => {
     await new Promise(resolve=>setTimeout(resolve,45_100));
     response=await request();assert.equal(response.status,503);assert.ok(!(await response.text()).includes(value));
   });
+});
+
+test('D1 gateway keys work without a GATEWAY_KEY secret binding',async()=>{
+  const mf=new Miniflare(convertV4MiniflareOptions({workers:[{
+    name:'gateway',modulesRoot:resolve('build'),modules:[{type:'ESModule',path:resolve('build/index.js')},{type:'CompiledWasm',path:resolve('build/index_bg.wasm')}],
+    compatibilityDate:'2026-12-16',kvNamespaces:['CONFIG'],d1Databases:['DB'],bindings:{ADMIN_KEY:'admin-test',UPSTREAM_KEY:'upstream-test'}
+  }]}));
+  try {
+    const kv=await mf.getKVNamespace('CONFIG');const d1=await d1For(mf);
+    const cfg={...config,providers:[provider('good','good.example')],aliases:{},combos:{},combo_strategies:{},gateway_keys:[config.gateway_keys[0]]};
+    await kv.put('config',JSON.stringify(cfg));
+    const adminHeaders={authorization:'Bearer admin-test','content-type':'application/json'};
+    const created=await mf.dispatchFetch('https://gateway.example/admin/gateway-keys',{method:'POST',headers:adminHeaders,body:JSON.stringify({label:'d1-only',policy:'g'})});
+    assert.equal(created.status,201);const body=await created.json();assert.match(body.key,/^ar-[A-Za-z0-9_-]{43}$/);
+    const ok=await mf.dispatchFetch('https://gateway.example/v1/models',{headers:{authorization:'Bearer '+body.key}});assert.equal(ok.status,200);await ok.text();
+    const unset=await mf.dispatchFetch('https://gateway.example/v1/models',{headers:{authorization:'Bearer gateway-test'}});assert.equal(unset.status,401);await unset.text();
+    const stored=(await d1.prepare('SELECT key_hash, prefix FROM gateway_keys').all()).results;
+    assert.equal(stored.length,1);assert.ok(!JSON.stringify(stored).includes(body.key));
+  } finally { await mf.dispose(); }
 });
 
 test('oversized stored configuration fails closed without leaking data',async()=>{
