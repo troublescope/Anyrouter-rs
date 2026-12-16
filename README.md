@@ -19,6 +19,7 @@ translates protocols when necessary, and tries ordered fallbacks before output.
 | `POST /v1/webfetch` | Firecrawl scrape |
 | `POST /v1/websearch` | Tavily → Brave → Firecrawl search |
 | `/admin/*` | JSON configuration management, provider test and model discovery |
+| `GET /admin/ui` | Public static provider-key page; no auth, no D1/KV access |
 | `GET /health` | Public liveness check |
 | `GET /agent-setup/:agent` | Public client setup snippets |
 | `GET /skills/anyrouter-webfetch` | Public installable skill text; `/SKILL.md` also works |
@@ -359,6 +360,46 @@ with D1 access exposes all stored values. Plaintext exists in isolate memory
 and is sent only to the configured upstream; use trusted provider URLs and keep
 `ADMIN_KEY`, D1 access, and Worker deployment access restricted.
 
+## Admin UI
+
+`GET /admin/ui` serves one static HTML page (a Rust `include_str!` constant, inline
+vanilla JS, no framework, no build step, no third-party asset) for adding,
+listing, enabling/disabling, and deleting provider keys through the existing
+`/admin/*` endpoints. It has no other features: no usage dashboard, no billing.
+
+**Auth model.** The page is public and contains no secrets, so it loads without a
+credential. The operator types `ADMIN_KEY` into a password field; the value lives
+only in page memory (never in a URL, cookie, storage, log, or page text), is sent as
+`Authorization: Bearer …` on each request, and is cleared from the input and from
+memory after submit and on Lock. Because it is memory-only, reloading the page asks
+for the key again. Every call still goes through the normal admin path, so the
+`admin:all` rate limit and failed-auth handling cover brute-force attempts from this
+page, and a wrong or missing key returns `401` without disclosing anything. The list
+is loaded once on connect and on an explicit Refresh click; there is no polling.
+Keys are masked server-side (`********` plus the last four characters), so the page
+never receives or shows a full value, including right after adding one.
+
+**Serving and headers.** The route is answered from a compile-time constant before
+the `/admin/` auth branch, so serving it performs no D1 or KV operation; the runtime
+test runs it in an instance with neither binding. It also skips the CORS wrapper, so
+its cache headers survive unchanged:
+
+| Header | Value |
+| --- | --- |
+| `Content-Type` | `text/html; charset=utf-8` |
+| `Content-Security-Policy` | `default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` |
+| `X-Frame-Options` | `DENY` |
+| `X-Content-Type-Options` | `nosniff` |
+| `Referrer-Policy` | `no-referrer` |
+| `Cache-Control` | `public, max-age=3600` |
+
+The page references no external URL at all, builds DOM with `textContent` instead of
+`innerHTML`, and every non-GET method on the path returns `405`. Bulk import takes
+one `provider:label:key` per line, posts them one at a time from the browser, and
+reports per-line results without echoing keys; the textarea is cleared once
+submitted. `script-src`/`style-src` still allow inline code because the page is one
+self-contained file; tighten them to a nonce or a same-origin script if you add one.
+
 ## Web tools and Token Saver
 
 `search:"auto"` on a non-streaming generation adds gateway `web_search` and
@@ -447,7 +488,8 @@ npm run deploy -- --dry-run
 ```
 
 The workerd suite loads compiled WASM with KV, D1, and a mock upstream. It checks auth,
-CORS, native fields, HTTP/SSE fallback, translation, legacy completions,
+CORS, the public `/admin/ui` page and its headers, native fields, HTTP/SSE fallback,
+translation, legacy completions,
 embeddings/images pass-through and gating, combo round-robin, dedicated
 xingchi/jarvis/agentrouter/freepi adapters, malformed upstream handling,
 admin mutations, large bodies, rate/body limiters on the new routes, and
@@ -457,7 +499,8 @@ heartbeat behavior. It requires no live secrets.
 
 This is a backend port of the core gateway flow, not full feature parity with the
 TypeScript reference at `7ae81451ccf7a4c4f33e692a4b854c551540b607`.
-There is no dashboard, D1 usage/billing ledger (D1 stores only encrypted provider
+There is no usage or billing dashboard (the only UI is the static provider-key page
+at `/admin/ui`), no D1 usage/billing ledger (D1 stores only encrypted provider
 keys), MCP, proxy transport, or
 weighted/fastest/cheapest routing (combo strategies are `ordered` and
 `round_robin` only). Embeddings and images are `openai_compat` pass-through
