@@ -106,6 +106,7 @@ pub fn parse(payload: &Value, filter: &Filter) -> Result<Vec<Model>> {
                 id: id.into(),
                 capabilities: c,
                 free,
+                enabled: true,
             });
         }
         if out.len() >= 2048 {

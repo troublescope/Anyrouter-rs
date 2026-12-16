@@ -277,7 +277,10 @@ KV config):
 - `GET /admin/export`; `POST /admin/import` with a full config document
 - `POST /admin/providers/:id/test` with `{}`
 - `POST /admin/providers/:id/sync-models` with
-  `{"only_free":false,"exclude":[]}`
+  `{"only_free":false,"exclude":[]}`; disabled models (`"enabled":false`) keep
+  their disabled state across syncs. Models default to enabled and can be
+  toggled through `PATCH /admin/providers/:id` with a `models` array; disabled
+  models are hidden from `/v1/models` and cannot be routed.
 
 ### Admin-managed gateway client keys
 
@@ -413,7 +416,8 @@ and is sent only to the configured upstream; use trusted provider URLs and keep
 
 `GET /admin/ui` serves one static HTML page (a Rust `include_str!` constant, inline
 vanilla JS, no framework, no build step, no third-party asset) for adding,
-listing, enabling/disabling, and deleting provider keys, and for creating,
+listing, enabling/disabling, and deleting provider keys, fetching provider model
+catalogs, enabling/disabling individual models, and for creating,
 listing, toggling, bulk-revoking, and revoking admin-managed gateway client keys.
 Gateway key creation uses a policy dropdown loaded from config, an optional expiry
 field, and a one-time reveal box with a Copy button; the reveal lives only in page

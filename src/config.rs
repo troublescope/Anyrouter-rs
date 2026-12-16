@@ -30,6 +30,8 @@ pub struct Model {
     pub capabilities: Capabilities,
     #[serde(default)]
     pub free: Option<bool>,
+    #[serde(default = "yes")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

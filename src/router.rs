@@ -114,7 +114,8 @@ impl State {
                 continue;
             }
             allowed = true;
-            if p.enabled && self.healthy(&p.id, now) && needs.accepts(&m.capabilities) {
+            if p.enabled && m.enabled && self.healthy(&p.id, now) && needs.accepts(&m.capabilities)
+            {
                 out.push((p, m));
             }
         }

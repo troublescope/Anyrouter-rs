@@ -249,6 +249,16 @@ test('WASM gateway in workerd', async t => {
     const exported=await call('/admin/export',undefined,{authorization:'Bearer admin-test'});const backup=await exported.json();assert.ok(backup.config_version>=Number(version));
     const restored=await call('/admin/import',backup,{authorization:'Bearer admin-test'});assert.equal(restored.status,200);await restored.text();
     const sync=await call('/admin/providers/new/sync-models',{}, {authorization:'Bearer admin-test'});assert.equal(sync.status,200);assert.equal((await sync.json()).models,1);
+    const getNew=async()=>{const r=await call('/admin/providers/new',undefined,{authorization:'Bearer admin-test'});assert.equal(r.status,200);return r.json();};
+    const patchNew=(body)=>mf.dispatchFetch('https://gateway.example/admin/providers/new',{method:'PATCH',headers:{authorization:'Bearer admin-test','content-type':'application/json'},body:JSON.stringify(body)});
+    let newProvider=await getNew();assert.equal(newProvider.models.length,1);assert.equal(newProvider.models[0].enabled,true);const newModelId=newProvider.models[0].id;
+    const disabledModel=await patchNew({models:newProvider.models.map(m=>({...m,enabled:false}))});assert.equal(disabledModel.status,200);await disabledModel.text();
+    const hiddenModel=await call('/v1/models?provider=new');assert.ok(!(await hiddenModel.json()).data.some(m=>m.id==='new/'+newModelId));
+    const blockedModel=await call('/v1/chat/completions',chat('new/'+newModelId));assert.equal(blockedModel.status,503);await blockedModel.text();
+    const resync=await call('/admin/providers/new/sync-models',{}, {authorization:'Bearer admin-test'});assert.equal(resync.status,200);await resync.text();
+    newProvider=await getNew();assert.equal(newProvider.models[0].id,newModelId);assert.equal(newProvider.models[0].enabled,false);
+    const enabledModel=await patchNew({models:newProvider.models.map(m=>({...m,enabled:true}))});assert.equal(enabledModel.status,200);await enabledModel.text();
+    const visibleModel=await call('/v1/models?provider=new');assert.ok((await visibleModel.json()).data.some(m=>m.id==='new/'+newModelId));
   });
   await t.test('admin gateway client keys: show once, policy, lifecycle, D1 hash-only',async()=>{
     const headers={authorization:'Bearer admin-test','content-type':'application/json'};

@@ -70,6 +70,8 @@ mod tests {
         assert!(HTML.contains("authorization: 'Bearer ' + adminKey"));
         assert!(HTML.contains("Gateway keys"));
         assert!(HTML.contains("/admin/gateway-keys"));
+        assert!(HTML.contains("Fetch models"));
+        assert!(HTML.contains("sync-models"));
         assert!(!HTML.contains("localStorage") && !HTML.contains("sessionStorage"));
         // No external fetch of any kind, and no inline HTML injection of API data.
         assert!(!HTML.contains("http://") && !HTML.contains("https://"));

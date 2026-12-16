@@ -979,12 +979,14 @@ fn list_models(c: &Config, key: &GatewayKey, url: &Url) -> ApiResult<Response> {
     };
     for p in &c.providers {
         for m in &p.models {
-            add(format!("{}/{}", p.id, m.id), p, m, "model");
+            if m.enabled {
+                add(format!("{}/{}", p.id, m.id), p, m, "model");
+            }
         }
     }
     for name in c.aliases.keys().chain(c.combos.keys()) {
         if let Ok(targets) = c.resolve(name) {
-            if let Some((p, m)) = targets.first() {
+            if let Some((p, m)) = targets.into_iter().find(|(_, m)| m.enabled) {
                 add(
                     name.clone(),
                     p,
@@ -1191,7 +1193,14 @@ async fn admin_api(mut req: Request, env: &Env, c: Rc<Config>) -> ApiResult<Resp
                 serde_json::from_value(value)
                     .map_err(|_| ApiError::new(400, "Invalid sync filter"))?
             };
-            let models = providers::catalog::parse(&catalog, &filter)?;
+            let mut models = providers::catalog::parse(&catalog, &filter)?;
+            if let Some(old) = c.providers.iter().find(|p| p.id == *id) {
+                for model in &mut models {
+                    if old.models.iter().any(|m| m.id == model.id && !m.enabled) {
+                        model.enabled = false;
+                    }
+                }
+            }
             let count = models.len();
             let mut updated = (*c).clone();
             updated
