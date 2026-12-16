@@ -99,6 +99,7 @@ pub fn parse(payload: &Value, filter: &Filter) -> Result<Vec<Model>> {
             tools: boolean(v, &["/capabilities/tools", "/supports_function_calling"])
                 .or_else(|| params.map(|a| a.iter().any(|x| x == "tools"))),
             image_gen: boolean(v, &["/capabilities/imageGen", "/supports_image_generation"]),
+            embeddings: boolean(v, &["/capabilities/embeddings", "/supports_embeddings"]),
         };
         if !out.iter().any(|m: &Model| m.id == id) {
             out.push(Model {

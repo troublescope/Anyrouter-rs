@@ -17,6 +17,7 @@ pub struct Capabilities {
     pub tools: Option<bool>,
     #[serde(rename = "imageGen")]
     pub image_gen: Option<bool>,
+    pub embeddings: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +96,14 @@ pub struct GatewayKey {
     pub token_saver: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComboStrategy {
+    #[default]
+    Ordered,
+    RoundRobin,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -106,6 +115,8 @@ pub struct Config {
     pub aliases: BTreeMap<String, String>,
     #[serde(default)]
     pub combos: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub combo_strategies: BTreeMap<String, ComboStrategy>,
     #[serde(default)]
     pub gateway_keys: Vec<GatewayKey>,
 }
@@ -280,7 +291,27 @@ impl Config {
             }
             self.resolve(name)?;
         }
+        for name in self.combo_strategies.keys() {
+            if !self.combos.contains_key(name) {
+                return Err(bad("Combo strategy requires an existing combo"));
+            }
+        }
         Ok(())
+    }
+
+    pub fn combo_strategy<'a>(&'a self, model: &'a str) -> Option<(&'a str, ComboStrategy)> {
+        let name = if self.combos.contains_key(model) {
+            Some(model)
+        } else {
+            self.aliases
+                .get(model)
+                .filter(|target| self.combos.contains_key(target.as_str()))
+                .map(|target| target.as_str())
+        }?;
+        Some((
+            name,
+            self.combo_strategies.get(name).copied().unwrap_or_default(),
+        ))
     }
 
     pub fn resolve<'a>(&'a self, name: &str) -> Result<Vec<(&'a Provider, &'a Model)>> {

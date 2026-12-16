@@ -234,6 +234,28 @@ impl Codec {
     }
     fn to_chat_chunks(&mut self, v: &Value, event: &str) -> Result<Vec<Value>> {
         match self.from {
+            Format::Completions => {
+                if !v["choices"].is_array() {
+                    return Err(ApiError::new(502, "Invalid completion stream chunk"));
+                }
+                if let Some(id) = v["id"].as_str() {
+                    self.id = id.into();
+                }
+                if let Some(u) = v.get("usage").filter(|v| !v.is_null()) {
+                    self.usage = u.clone();
+                }
+                if v["choices"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["finish_reason"].is_string())
+                {
+                    self.terminal = true;
+                }
+                let mut v = v.clone();
+                v["model"] = json!(self.model);
+                Ok(vec![v])
+            }
             Format::Chat => {
                 if !v["choices"].is_array() {
                     return Err(ApiError::new(502, "Invalid chat stream chunk"));
@@ -256,6 +278,10 @@ impl Codec {
                 v["model"] = json!(self.model);
                 Ok(vec![v])
             }
+            Format::Embeddings | Format::Images => Err(ApiError::new(
+                400,
+                "Streaming is not supported for this format",
+            )),
             Format::Messages => {
                 let kind = v["type"].as_str().unwrap_or(event);
                 let index = v["index"].as_u64().unwrap_or(0) as usize;
@@ -418,6 +444,30 @@ impl Codec {
             }
             return Ok(());
         }
+        if self.to == Format::Completions {
+            self.started = true;
+            if self.from == Format::Completions {
+                self.queue.push_back(sse(&chunk));
+                return Ok(());
+            }
+            let choice = chunk["choices"][0].clone();
+            let finish = match choice["finish_reason"].as_str() {
+                Some("tool_calls" | "function_call") => json!("stop"),
+                Some(s) => json!(s),
+                None => Value::Null,
+            };
+            let id = chunk["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&self.id)
+                .to_owned();
+            let mut out = json!({"id":id,"object":"text_completion","model":self.model,"choices":[{"index":0,"text":translate::text(&choice["delta"]["content"]),"finish_reason":finish}]});
+            if let Some(created) = chunk.get("created") {
+                out["created"] = created.clone();
+            }
+            self.queue.push_back(sse(&out));
+            return Ok(());
+        }
         if !self.started {
             self.started = true;
             if self.to == Format::Messages {
@@ -489,7 +539,7 @@ impl Codec {
                 } else if t.started && !args.is_empty() {
                     self.tool_delta(&t, args);
                 }
-                if self.to == Format::Messages && t.started {
+                if matches!(self.to, Format::Messages | Format::Responses) && t.started {
                     t.args.clear();
                 }
                 self.tools.insert(i, t);
@@ -515,7 +565,9 @@ impl Codec {
                 json!({"index":t.index,"delta":{"type":"input_json_delta","partial_json":args}}),
             );
         } else {
-            self.output[t.index]["arguments"] = json!(t.args);
+            if let Value::String(cur) = &mut self.output[t.index]["arguments"] {
+                cur.push_str(args);
+            }
             self.event(
                 "response.function_call_arguments.delta",
                 json!({"item_id":format!("fc_{}",t.id),"output_index":t.index,"delta":args}),
@@ -574,8 +626,9 @@ impl Codec {
             }
             let (i, _) = self.open_text.unwrap();
             let field = if thinking { "summary" } else { "content" };
-            let old = self.output[i][field][0]["text"].as_str().unwrap_or("");
-            self.output[i][field][0]["text"] = json!(format!("{old}{s}"));
+            if let Value::String(cur) = &mut self.output[i][field][0]["text"] {
+                cur.push_str(s);
+            }
             let name = if thinking {
                 "response.reasoning_summary_text.delta"
             } else {
@@ -597,6 +650,12 @@ impl Codec {
                 let mut chunk = self.chunk(json!({}), Value::Null);
                 chunk["choices"] = json!([]);
                 chunk["usage"] = self.usage.clone();
+                self.queue.push_back(sse(&chunk));
+            }
+            self.queue.push_back(b"data: [DONE]\n\n".to_vec());
+        } else if self.to == Format::Completions {
+            if !self.usage.is_null() {
+                let chunk = json!({"id":self.id,"object":"text_completion","model":self.model,"choices":[],"usage":self.usage.clone()});
                 self.queue.push_back(sse(&chunk));
             }
             self.queue.push_back(b"data: [DONE]\n\n".to_vec());
@@ -639,11 +698,13 @@ impl Codec {
     pub fn error(&mut self, err: &ApiError) {
         self.queue.clear();
         let body = err.body(self.to);
-        self.queue.push_back(if self.to == Format::Chat {
-            sse(&body)
-        } else {
-            named("error", body)
-        });
+        self.queue.push_back(
+            if self.to == Format::Chat || self.to == Format::Completions {
+                sse(&body)
+            } else {
+                named("error", body)
+            },
+        );
         self.finished = true;
     }
 }
@@ -733,6 +794,58 @@ mod tests {
         assert!(c.finished());
     }
     #[test]
+    fn completions_translated_and_native_streams() {
+        let mut c = Codec::new(Format::Messages, Format::Completions, "p/m");
+        for v in [
+            json!({"type":"message_start","message":{"id":"m1","usage":{"input_tokens":5}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hel"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}),
+            json!({"type":"message_stop"}),
+        ] {
+            c.feed(&sse(&v)).unwrap();
+        }
+        let out = drain(&mut c);
+        assert!(out.contains("\"object\":\"text_completion\""), "{out}");
+        assert!(out.contains("\"text\":\"hel\""), "{out}");
+        assert!(out.contains("\"text\":\"lo\""), "{out}");
+        assert!(out.contains("\"finish_reason\":\"stop\""), "{out}");
+        assert!(out.contains("\"prompt_tokens\":5"), "{out}");
+        assert!(!out.contains("\"delta\""), "{out}");
+        assert!(out.ends_with("data: [DONE]\n\n"), "{out}");
+        let mut c = Codec::new(Format::Chat, Format::Completions, "p/m");
+        for v in [
+            json!({"id":"x","choices":[{"index":0,"delta":{"content":"hi","reasoning_content":"secret"},"finish_reason":null}]}),
+            json!({"id":"x","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}),
+            json!({"id":"x","choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}),
+        ] {
+            c.feed(&sse(&v)).unwrap();
+        }
+        c.feed(b"data: [DONE]\n\n").unwrap();
+        let out = drain(&mut c);
+        assert!(out.contains("\"text\":\"hi\""), "{out}");
+        assert!(out.contains("\"finish_reason\":\"length\""), "{out}");
+        assert!(out.contains("\"total_tokens\":3"), "{out}");
+        assert!(!out.contains("secret"), "{out}");
+        assert!(out.ends_with("data: [DONE]\n\n"), "{out}");
+        let mut c = Codec::new(Format::Completions, Format::Completions, "alias");
+        for v in [
+            json!({"id":"cmpl-9","object":"text_completion","model":"upstream","vendor":{"keep":1},"choices":[{"index":0,"text":"hey","finish_reason":null}]}),
+            json!({"id":"cmpl-9","object":"text_completion","model":"upstream","choices":[{"index":0,"text":"","finish_reason":"stop"}]}),
+            json!({"id":"cmpl-9","object":"text_completion","model":"upstream","choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}),
+        ] {
+            c.feed(&sse(&v)).unwrap();
+        }
+        c.feed(b"data: [DONE]\n\n").unwrap();
+        let out = drain(&mut c);
+        assert!(out.contains("\"text\":\"hey\""), "{out}");
+        assert!(out.contains("\"keep\":1"), "{out}");
+        assert!(out.contains("\"model\":\"alias\""), "{out}");
+        assert!(!out.contains("\"model\":\"upstream\""), "{out}");
+        assert_eq!(out.matches("[DONE]").count(), 1, "{out}");
+        assert!(out.ends_with("data: [DONE]\n\n"), "{out}");
+    }
+    #[test]
     fn chat_to_messages_and_responses() {
         for f in [Format::Messages, Format::Responses] {
             let mut c = Codec::new(Format::Chat, f, "m");
@@ -752,6 +865,39 @@ mod tests {
                 "response.completed"
             }));
         }
+    }
+    #[test]
+    #[ignore = "profiling scenario; run: cargo test --release --lib profiling_ -- --ignored --nocapture"]
+    fn profiling_long_responses_aggregation() {
+        use std::{hint::black_box, time::Instant};
+        let piece = "x".repeat(512);
+        let mut frames = Vec::with_capacity(1025);
+        for _ in 0..1024 {
+            frames.push(sse(
+                &json!({"id":"x","choices":[{"index":0,"delta":{"content":piece},"finish_reason":null}]}),
+            ));
+        }
+        frames.push(sse(
+            &json!({"id":"x","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+        ));
+        let start = Instant::now();
+        let mut c = Codec::new(Format::Chat, Format::Responses, "m");
+        for frame in black_box(&frames) {
+            c.feed(frame).unwrap();
+        }
+        c.feed(b"data: [DONE]\n\n").unwrap();
+        let out = drain(&mut c);
+        let elapsed = start.elapsed();
+        assert!(out.contains("response.completed"), "missing terminal event");
+        let aggregated = "x".repeat(512 * 1024);
+        assert!(
+            out.contains(&aggregated),
+            "aggregated text missing or short"
+        );
+        println!(
+            "profiling aggregate Chat->Responses 1024x512B deltas: 1 request in {elapsed:?} (output {} bytes)",
+            out.len()
+        );
     }
 }
 

@@ -1,6 +1,6 @@
 use crate::{
     auth,
-    config::{Capabilities, Config, GatewayKey, Model, Provider},
+    config::{Capabilities, ComboStrategy, Config, GatewayKey, Model, Provider},
     error::{ApiError, Result},
 };
 use std::collections::HashMap;
@@ -9,12 +9,16 @@ use std::collections::HashMap;
 pub struct Needs {
     pub tools: bool,
     pub vision: bool,
+    pub embeddings: bool,
+    pub image_gen: bool,
     pub context: u64,
 }
 impl Needs {
     pub fn accepts(&self, c: &Capabilities) -> bool {
         (!self.tools || c.tools == Some(true))
             && (!self.vision || c.vision == Some(true))
+            && (!self.embeddings || c.embeddings == Some(true))
+            && (!self.image_gen || c.image_gen == Some(true))
             && (self.context == 0 || c.context.is_none_or(|n| n >= self.context))
     }
 }
@@ -30,6 +34,7 @@ struct Health {
 pub struct State {
     health: HashMap<String, Health>,
     sticky: HashMap<String, (String, u64)>,
+    combo_rr: HashMap<String, usize>,
 }
 impl State {
     pub fn healthy(&self, provider: &str, now: u64) -> bool {
@@ -83,7 +88,7 @@ impl State {
         }
     }
     pub fn candidates<'a>(
-        &self,
+        &mut self,
         c: &'a Config,
         model: &str,
         key: &GatewayKey,
@@ -115,6 +120,14 @@ impl State {
                 "No healthy model with verified required capabilities",
             ));
         }
+        if let Some((combo, ComboStrategy::RoundRobin)) = c.combo_strategy(model) {
+            if out.len() > 1 {
+                let counter = self.combo_rr.entry(combo.to_owned()).or_insert(0);
+                let start = *counter % out.len();
+                *counter = counter.wrapping_add(1);
+                out.rotate_left(start);
+            }
+        }
         if let Some((pid, expiry)) = session.and_then(|s| self.sticky.get(s)) {
             if *expiry > now {
                 if let Some(i) = out.iter().position(|(p, _)| &p.id == pid) {
@@ -128,6 +141,7 @@ impl State {
     pub fn prune(&mut self, c: &Config) {
         self.health
             .retain(|id, _| c.providers.iter().any(|p| &p.id == id));
+        self.combo_rr.retain(|name, _| c.combos.contains_key(name));
     }
 }
 
@@ -180,6 +194,113 @@ mod tests {
         }
         assert!(!s.healthy("p", 1));
         assert!(s.healthy("p", 30_001));
+    }
+    #[test]
+    fn combo_round_robin_rotates_and_ordered_stays_put() {
+        let provider = |id: &str, host: &str| json!({"id":id,"type":"openai_compat","base_url":format!("https://{host}/v1"),"models":[{"id":"m"}]});
+        let c: Config = serde_json::from_value(json!({
+            "providers":[provider("p1","a.example"),provider("p2","b.example"),provider("p3","c.example")],
+            "combos":{"rr":["p1/m","p2/m","p3/m"],"plain":["p1/m","p2/m"]},
+            "combo_strategies":{"rr":"round_robin"},
+            "aliases":{"fast-rr":"rr"},
+            "gateway_keys":[{"id":"g","label":"test","secret":"GW"}]
+        }))
+        .unwrap();
+        c.validate().unwrap();
+        let ids =
+            |v: &Vec<(&Provider, &Model)>| v.iter().map(|(p, _)| p.id.clone()).collect::<Vec<_>>();
+        let mut s = State::default();
+        let seq: Vec<Vec<String>> = (0..4)
+            .map(|_| {
+                ids(&s
+                    .candidates(&c, "rr", &c.gateway_keys[0], &Needs::default(), None, 0)
+                    .unwrap())
+            })
+            .collect();
+        assert_eq!(seq[0], ["p1", "p2", "p3"]);
+        assert_eq!(seq[1], ["p2", "p3", "p1"]);
+        assert_eq!(seq[2], ["p3", "p1", "p2"]);
+        assert_eq!(seq[3], ["p1", "p2", "p3"]);
+        for _ in 0..2 {
+            assert_eq!(
+                ids(&s
+                    .candidates(&c, "plain", &c.gateway_keys[0], &Needs::default(), None, 0)
+                    .unwrap())[0],
+                "p1"
+            );
+        }
+        let mut s2 = State::default();
+        assert_eq!(
+            ids(&s2
+                .candidates(
+                    &c,
+                    "fast-rr",
+                    &c.gateway_keys[0],
+                    &Needs::default(),
+                    None,
+                    0
+                )
+                .unwrap())[0],
+            "p1"
+        );
+        assert_eq!(
+            ids(&s2
+                .candidates(&c, "rr", &c.gateway_keys[0], &Needs::default(), None, 0)
+                .unwrap())[0],
+            "p2"
+        );
+        s2.success("p3", Some("sess"), 0);
+        assert_eq!(
+            ids(&s2
+                .candidates(
+                    &c,
+                    "rr",
+                    &c.gateway_keys[0],
+                    &Needs::default(),
+                    Some("sess"),
+                    0
+                )
+                .unwrap())[0],
+            "p3"
+        );
+        let bad: Config =
+            serde_json::from_value(json!({"combo_strategies":{"nope":"round_robin"}})).unwrap();
+        assert!(bad.validate().is_err());
+    }
+    #[test]
+    fn needs_require_explicit_embeddings_and_image_gen() {
+        let caps: Capabilities =
+            serde_json::from_value(json!({"embeddings":true,"imageGen":true})).unwrap();
+        assert!(
+            Needs {
+                embeddings: true,
+                ..Needs::default()
+            }
+            .accepts(&caps)
+        );
+        assert!(
+            Needs {
+                image_gen: true,
+                ..Needs::default()
+            }
+            .accepts(&caps)
+        );
+        let unknown = Capabilities::default();
+        assert!(
+            !Needs {
+                embeddings: true,
+                ..Needs::default()
+            }
+            .accepts(&unknown)
+        );
+        assert!(
+            !Needs {
+                image_gen: true,
+                ..Needs::default()
+            }
+            .accepts(&unknown)
+        );
+        assert!(Needs::default().accepts(&unknown));
     }
     #[test]
     fn fallback_stops_after_first_byte() {

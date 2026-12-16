@@ -9,6 +9,9 @@ translates protocols when necessary, and tries ordered fallbacks before output.
 | Route | Behavior |
 | --- | --- |
 | `POST /v1/chat/completions` | OpenAI Chat, JSON and SSE |
+| `POST /v1/completions` | Legacy text completion, JSON and SSE |
+| `POST /v1/embeddings` | OpenAI Embeddings pass-through (`openai_compat` only) |
+| `POST /v1/images/generations` | OpenAI Images pass-through (`openai_compat` only) |
 | `POST /v1/messages` | Anthropic Messages, JSON and SSE |
 | `POST /v1/responses` | OpenAI Responses, JSON and SSE |
 | `POST /v1/messages/count_tokens` | Local estimate, not a model tokenizer |
@@ -101,16 +104,56 @@ curl -sS "$BASE_URL/v1/responses" \
   -H "Authorization: Bearer $ANYROUTER_API_KEY" -H 'Content-Type: application/json' \
   -d '{"model":"default","input":"Hello"}'
 
+curl -sS "$BASE_URL/v1/completions" \
+  -H "Authorization: Bearer $ANYROUTER_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"default","prompt":"Hello"}'
+
+curl -sS "$BASE_URL/v1/embeddings" \
+  -H "Authorization: Bearer $ANYROUTER_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"openai/embed-model","input":"Hello"}'
+
+curl -sS "$BASE_URL/v1/images/generations" \
+  -H "Authorization: Bearer $ANYROUTER_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"openai/image-model","prompt":"A cat"}'
+
 curl -sS "$BASE_URL/v1/webfetch" \
   -H "Authorization: Bearer $ANYROUTER_API_KEY" -H 'Content-Type: application/json' \
   -d '{"url":"https://example.com","formats":["markdown"],"onlyMainContent":true}'
 ```
 
 `/v1/models` filters: `provider`, `status=ok|failing`, `tier=free|paid|unknown`,
-`kind=model|alias|combo`, `tools`, `vision`, `imageGen`, and `min_context`.
+`kind=model|alias|combo`, `tools`, `vision`, `imageGen`, `embeddings`, and `min_context`.
 Sorting: `sort=name|context|status` and `order=desc` (context defaults descending).
 Unknown capability metadata is returned as null. Tool/vision requests require
 explicit support; unknown context does not disqualify a model.
+
+### Legacy completions, embeddings, and images
+
+`POST /v1/completions` accepts a string `prompt` only; array prompts are
+rejected with an OpenAI-style `invalid_request_error`. For `openai_compat` /
+`custom_openai` providers the request is passed through with only `model`
+rewritten (and the provider base URL applied). For chat-only providers
+(Anthropic, Gemini, Antigravity, OpenAI Responses) the prompt becomes a single
+user message through the existing chat translation path, and the reply is
+converted back to `choices[].text`, `finish_reason`, and `usage`. Reasoning
+text has no legacy channel and is dropped; a `tool_calls` finish becomes
+`stop`. Streaming emits `text_completion` chunks, a usage chunk when the
+upstream reports usage, and ends with `data: [DONE]`. `echo=true`,
+`logprobs` (other than `null`/`0`), `best_of` (other than `null`/`1`), and a
+non-empty `suffix` are rejected explicitly; the default values
+(`echo:false`, `logprobs:null`, `best_of:1`, `suffix:null`) are accepted.
+`n>1` works only on the native pass-through path and is rejected for
+translated providers. All completions requests use the same authentication,
+body limiter, `allowed_models`, rate limit, and fallback-before-output rules
+as the other generation routes (translated requests keep the 256 KiB bound).
+Gateway `search:"auto"` is not supported on this route.
+
+`POST /v1/embeddings` and `POST /v1/images/generations` are pass-through to
+`openai_compat` / `custom_openai` providers whose model is marked
+`"capabilities":{"embeddings":true}` or `"capabilities":{"imageGen":true}`.
+Unmarked models and non-OpenAI-compatible providers return `503`. Streaming
+requests are rejected; responses are JSON under the same 4 MiB bound as other
+JSON generation responses.
 
 ## Configuration and routing
 
@@ -120,7 +163,8 @@ rejected. Provider base URLs include the API prefix (for example `/v1`).
 
 Provider types:
 
-- `openai_compat` / `custom_openai`: Chat Completions upstream.
+- `openai_compat` / `custom_openai`: Chat Completions upstream; also serves
+  `/v1/completions`, `/v1/embeddings`, and `/v1/images/generations` pass-through.
 - `openai_responses`: Responses upstream, including native stateful input.
 - `anthropic` / `custom_claude`: Anthropic Messages upstream.
 - `gemini`: Gemini upstream; use a base such as
@@ -152,6 +196,20 @@ attempts occur. Ordinary 4xx errors stop routing; 429 and 5xx can fall back befo
 output. Once SSE begins, errors end that stream; they do not retry another provider
 or emit a successful `[DONE]`. Idle upstream streams receive 15-second comments.
 
+Combo routing is `ordered` by default (the order above). A combo may set
+`"combo_strategies":{"<combo>":"round_robin"}` to rotate the starting target
+per request while keeping the rotated fallback order; an alias pointing at the
+combo uses the combo's strategy, and session stickiness still takes precedence.
+The counter is per isolate in memory only — no KV writes and no cross-isolate
+synchronization — and resets when the isolate recycles:
+
+```json
+{
+  "combos": { "default": ["fast", "backup/model-b"] },
+  "combo_strategies": { "default": "round_robin" }
+}
+```
+
 `allowed_models` permits requested aliases/combos or resolved direct names; an
 empty list allows all configured models. Each gateway key has `enabled`,
 `rate_limit` (requests/minute), and `token_saver` policy.
@@ -169,6 +227,9 @@ Use Bearer `ADMIN_KEY`. CRUD collections are `providers`, nested
 - `POST /admin/providers` to create
 - `PUT` / `PATCH` / `DELETE /admin/providers/:id` to change/remove
 - `GET /admin/aliases` / `/admin/combos`; `PUT` / `DELETE` their `/:name`
+- `GET /admin/combo-strategies` / `/admin/combo-strategies/:name`;
+  `PUT` / `DELETE` `/admin/combo-strategies/:name` (deleting a combo also
+  removes its strategy)
 - `GET /admin/export`; `POST /admin/import` with a full config document
 - `POST /admin/providers/:id/test` with `{}`
 - `POST /admin/providers/:id/sync-models` with
@@ -237,8 +298,36 @@ Replace placeholders with your gateway key and an allowed model alias.
 
 Cloudflare currently documents Free limits of 10 ms CPU/request, 128 MB/isolate,
 50 subrequests/request and 100,000 requests/day. These bounds reduce resource
-exposure; **production Free-plan CPU compliance has not been measured**.
-Large JSON translation and long Responses aggregation need real workload profiling.
+exposure; **production Free-plan CPU compliance has not been measured** (see
+Profiling below).
+
+### Profiling scenarios (native, not Workers CPU)
+
+Ignored Rust tests measure the two known hot paths; run them with:
+
+```sh
+cargo test --release --lib profiling_ -- --ignored --nocapture
+```
+
+Measured locally with `rustc 1.99.0` on an Intel Core i5-12400F (native
+x86_64 `--release`, indicative only — not WASM/workerd CPU time):
+
+| Scenario | Workload | Result |
+| --- | --- | --- |
+| Translate Messages → Chat → Responses | ~250 KiB body, 200 iterations | 118–177 ms total (≈0.6–0.9 ms/iteration) |
+| Translate Completions → Chat → Messages | ~250 KiB body, 200 iterations | 117–137 ms total (≈0.6–0.7 ms/iteration) |
+| Aggregate Chat → Responses stream | 1024 deltas × 512 B (512 KiB retained), 1 request | 302 ms before fix → 14.5 ms after |
+
+The aggregation fix replaces a per-delta `format!("{old}{s}")` copy of the
+accumulated text (quadratic in retained bytes) with an in-place `push_str`,
+and applies the same append-only change to streamed tool-call arguments in
+Responses output. Translation near the 256 KiB limit is dominated by ordinary
+clone-plus-serialize work; no quadratic path was found there. These native
+numbers **do not establish Free-plan compliance**: workerd CPU accounting and
+WASM speed differ, and even after the fix a worst-case aggregation request
+(512 KiB over 1024 deltas) costs ~14.5 ms natively before network, KV, and
+upstream parsing in the real pipeline. Real-workload profiling on deployed
+Workers is still required before claiming the 10 ms Free budget.
 
 ```sh
 cargo fmt --check
@@ -250,16 +339,20 @@ npm run deploy -- --dry-run
 ```
 
 The workerd suite loads compiled WASM with KV and a mock upstream. It checks auth,
-CORS, native fields, HTTP/SSE fallback, translation, malformed upstream handling,
-admin mutations, large bodies, and heartbeat behavior. It requires no live secrets.
+CORS, native fields, HTTP/SSE fallback, translation, legacy completions,
+embeddings/images pass-through and gating, combo round-robin, malformed upstream
+handling, admin mutations, large bodies, rate/body limiters on the new routes,
+and heartbeat behavior. It requires no live secrets.
 
 ## Compatibility scope
 
 This is a backend port of the core gateway flow, not full feature parity with the
 TypeScript reference at `7ae81451ccf7a4c4f33e692a4b854c551540b607`.
-There is no dashboard, D1 usage/billing ledger, embeddings/images endpoint, MCP,
-proxy transport, provider-specific endpoint recovery, or weighted/fastest/cheapest
-routing. Providers requiring specialized session headers or forced upstream
+There is no dashboard, D1 usage/billing ledger, MCP, proxy transport,
+provider-specific endpoint recovery, or weighted/fastest/cheapest routing
+(combo strategies are `ordered` and `round_robin` only). Embeddings and images
+are `openai_compat` pass-through only, with no translation or streaming.
+Providers requiring specialized session headers or forced upstream
 streaming need dedicated handling. Cross-protocol translation supports common
 text, images, reasoning, and function tools; provider-specific fields are preserved
 only on matching native paths. Stateful Responses input requires

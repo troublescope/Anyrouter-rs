@@ -12,6 +12,9 @@ pub enum Format {
     Messages,
     Responses,
     Gemini,
+    Completions,
+    Embeddings,
+    Images,
 }
 impl Format {
     pub fn path(self) -> &'static str {
@@ -20,6 +23,9 @@ impl Format {
             Self::Messages => "/messages",
             Self::Responses => "/responses",
             Self::Gemini => "",
+            Self::Completions => "/completions",
+            Self::Embeddings => "/embeddings",
+            Self::Images => "/images/generations",
         }
     }
 }
@@ -86,6 +92,121 @@ impl<'a> Envelope<'a> {
             needs,
         })
     }
+    pub fn validate_completions(&self) -> Result<()> {
+        let raw = self
+            .fields
+            .get("prompt")
+            .ok_or_else(|| ApiError::new(400, "prompt is required"))?;
+        if raw.get().starts_with('[') {
+            return Err(ApiError::new(
+                400,
+                "prompt must be a string; array prompts are not supported",
+            ));
+        }
+        if !raw.get().starts_with('"') {
+            return Err(ApiError::new(400, "prompt must be a string"));
+        }
+        if self.fields.get("echo").is_some_and(|v| v.get() == "true") {
+            return Err(ApiError::new(
+                400,
+                "echo is not supported for /v1/completions",
+            ));
+        }
+        if let Some(v) = self.fields.get("logprobs") {
+            if !matches!(v.get(), "null" | "0") {
+                return Err(ApiError::new(
+                    400,
+                    "logprobs is not supported for /v1/completions",
+                ));
+            }
+        }
+        if let Some(v) = self.fields.get("best_of") {
+            if !matches!(v.get(), "null" | "1") {
+                return Err(ApiError::new(
+                    400,
+                    "best_of is not supported for /v1/completions",
+                ));
+            }
+        }
+        if let Some(v) = self.fields.get("suffix") {
+            let empty = v.get() == "null"
+                || (v.get().starts_with('"')
+                    && serde_json::from_str::<String>(v.get()).is_ok_and(|s| s.is_empty()));
+            if !empty {
+                return Err(ApiError::new(
+                    400,
+                    "suffix is not supported for /v1/completions",
+                ));
+            }
+        }
+        for name in ["tools", "functions"] {
+            if let Some(raw) = self.fields.get(name) {
+                let items: Vec<&RawValue> = serde_json::from_str(raw.get())
+                    .map_err(|_| ApiError::new(400, "tools/functions must be arrays"))?;
+                if !items.is_empty() {
+                    return Err(ApiError::new(
+                        400,
+                        "tools are not supported for /v1/completions",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn validate_embeddings(&self) -> Result<()> {
+        if self.stream {
+            return Err(ApiError::new(
+                400,
+                "streaming is not supported for /v1/embeddings",
+            ));
+        }
+        let raw = self
+            .fields
+            .get("input")
+            .ok_or_else(|| ApiError::new(400, "input is required"))?;
+        let valid = if raw.get().starts_with('"') {
+            serde_json::from_str::<String>(raw.get()).is_ok_and(|s| !s.is_empty())
+        } else if raw.get().starts_with('[') {
+            let items: Vec<&RawValue> = serde_json::from_str(raw.get())
+                .map_err(|_| ApiError::new(400, "input must be a nonempty string or array"))?;
+            !items.is_empty()
+                && items.iter().all(|i| {
+                    i.get().starts_with(['"', '[']) || serde_json::from_str::<f64>(i.get()).is_ok()
+                })
+        } else {
+            false
+        };
+        if !valid {
+            return Err(ApiError::new(
+                400,
+                "input must be a nonempty string or array",
+            ));
+        }
+        if let Some(d) = self.fields.get("dimensions") {
+            if d.get() != "null" && !serde_json::from_str::<u64>(d.get()).is_ok_and(|n| n > 0) {
+                return Err(ApiError::new(400, "dimensions must be a positive integer"));
+            }
+        }
+        Ok(())
+    }
+    pub fn validate_images(&self) -> Result<()> {
+        if self.stream {
+            return Err(ApiError::new(
+                400,
+                "streaming is not supported for /v1/images/generations",
+            ));
+        }
+        let raw = self
+            .fields
+            .get("prompt")
+            .ok_or_else(|| ApiError::new(400, "prompt is required"))?;
+        if !raw.get().starts_with('"')
+            || !serde_json::from_str::<String>(raw.get()).is_ok_and(|s| !s.is_empty())
+        {
+            return Err(ApiError::new(400, "prompt must be a nonempty string"));
+        }
+        Ok(())
+    }
     pub fn rewrite_model(&self, body: &str, model: &str) -> String {
         let raw = self.fields["model"].get();
         let offset = raw.as_ptr() as usize - body.as_ptr() as usize;
@@ -131,7 +252,7 @@ fn requirements(raw: &RawValue, depth: usize, needs: &mut Needs) -> Result<()> {
 fn array(v: &Value) -> Vec<Value> {
     v.as_array().cloned().unwrap_or_default()
 }
-fn text(v: &Value) -> String {
+pub(crate) fn text(v: &Value) -> String {
     if let Some(s) = v.as_str() {
         return s.into();
     }
@@ -181,9 +302,98 @@ fn content_to_chat(content: &Value) -> Value {
     )
 }
 
+fn check_completions_value(v: &Value) -> Result<String> {
+    let prompt = match v.get("prompt") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(_)) => {
+            return Err(ApiError::new(
+                400,
+                "prompt must be a string; array prompts are not supported",
+            ));
+        }
+        Some(_) => return Err(ApiError::new(400, "prompt must be a string")),
+        None => return Err(ApiError::new(400, "prompt is required")),
+    };
+    if v.get("echo") == Some(&json!(true)) {
+        return Err(ApiError::new(
+            400,
+            "echo is not supported for /v1/completions",
+        ));
+    }
+    if let Some(l) = v.get("logprobs") {
+        if !l.is_null() && l.as_u64() != Some(0) {
+            return Err(ApiError::new(
+                400,
+                "logprobs is not supported for /v1/completions",
+            ));
+        }
+    }
+    if let Some(b) = v.get("best_of") {
+        if !b.is_null() && b.as_u64() != Some(1) {
+            return Err(ApiError::new(
+                400,
+                "best_of is not supported for /v1/completions",
+            ));
+        }
+    }
+    if let Some(s) = v.get("suffix") {
+        if !s.is_null() && !(s.as_str().is_some_and(|s| s.is_empty())) {
+            return Err(ApiError::new(
+                400,
+                "suffix is not supported for /v1/completions",
+            ));
+        }
+    }
+    for name in ["tools", "functions"] {
+        if v.get(name)
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            return Err(ApiError::new(
+                400,
+                "tools are not supported for /v1/completions",
+            ));
+        }
+    }
+    if let Some(n) = v.get("n") {
+        if !n.is_null() && n.as_u64() != Some(1) {
+            return Err(ApiError::new(
+                400,
+                "n > 1 is not supported for translated completions; use an openai_compat provider",
+            ));
+        }
+    }
+    Ok(prompt)
+}
+
+pub fn completions_to_chat(v: &Value) -> Result<Value> {
+    let prompt = check_completions_value(v)?;
+    let mut out = json!({"model":v["model"],"stream":v["stream"].as_bool().unwrap_or(false),"messages":[{"role":"user","content":prompt}]});
+    for k in [
+        "temperature",
+        "top_p",
+        "stop",
+        "presence_penalty",
+        "frequency_penalty",
+        "seed",
+        "logit_bias",
+    ] {
+        if let Some(x) = v.get(k) {
+            out[k] = x.clone();
+        }
+    }
+    if let Some(max) = v.get("max_tokens").or(v.get("max_completion_tokens")) {
+        out["max_tokens"] = max.clone();
+    }
+    Ok(out)
+}
+
 pub fn request_to_chat(v: &Value, from: Format) -> Result<Value> {
     if from == Format::Chat {
         return Ok(v.clone());
+    }
+    if from == Format::Completions {
+        return completions_to_chat(v);
     }
     let mut out = json!({"model":v["model"],"stream":v["stream"].as_bool().unwrap_or(false)});
     for k in [
@@ -315,6 +525,15 @@ pub fn chat_to_request(chat: &Value, to: Format) -> Result<Value> {
     if to == Format::Chat {
         return Ok(chat.clone());
     }
+    if matches!(
+        to,
+        Format::Completions | Format::Embeddings | Format::Images
+    ) {
+        return Err(ApiError::new(
+            400,
+            "This format is a client format; native providers use pass-through",
+        ));
+    }
     if to == Format::Gemini {
         return crate::providers::gemini::request(chat);
     }
@@ -436,6 +655,26 @@ pub fn response_to_chat(v: &Value, from: Format) -> Result<Value> {
     if from == Format::Gemini {
         return crate::providers::gemini::response(v);
     }
+    if from == Format::Completions {
+        let choice = v["choices"]
+            .as_array()
+            .and_then(|a| a.first())
+            .ok_or_else(|| ApiError::new(502, "Upstream response has no choices"))?;
+        let input = v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+        let output = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+        let total = v["usage"]["total_tokens"]
+            .as_u64()
+            .unwrap_or_else(|| input.saturating_add(output));
+        return Ok(
+            json!({"id":v.get("id").cloned().unwrap_or(json!("cmpl-gateway")),"object":"chat.completion","model":v["model"],"choices":[{"index":0,"message":{"role":"assistant","content":text(&choice["text"])},"finish_reason":choice["finish_reason"].as_str().unwrap_or("stop")}],"usage":{"prompt_tokens":input,"completion_tokens":output,"total_tokens":total}}),
+        );
+    }
+    if matches!(from, Format::Embeddings | Format::Images) {
+        return Err(ApiError::new(
+            400,
+            "This format is a client format; native providers use pass-through",
+        ));
+    }
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tools = Vec::new();
@@ -477,9 +716,39 @@ pub fn response_to_chat(v: &Value, from: Format) -> Result<Value> {
     )
 }
 
+pub fn chat_to_completions_response(v: &Value) -> Result<Value> {
+    let choice = v["choices"]
+        .as_array()
+        .and_then(|a| a.first())
+        .ok_or_else(|| ApiError::new(502, "Upstream response has no choices"))?;
+    let finish = match choice["finish_reason"].as_str().unwrap_or("stop") {
+        "tool_calls" | "function_call" => "stop",
+        other => other,
+    };
+    let input = v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+    let output = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+    let total = v["usage"]["total_tokens"]
+        .as_u64()
+        .unwrap_or_else(|| input.saturating_add(output));
+    let mut out = json!({"id":v.get("id").cloned().unwrap_or(json!("cmpl-gateway")),"object":"text_completion","model":v["model"],"choices":[{"index":0,"text":text(&choice["message"]["content"]),"finish_reason":finish}],"usage":{"prompt_tokens":input,"completion_tokens":output,"total_tokens":total}});
+    if let Some(created) = v.get("created") {
+        out["created"] = created.clone();
+    }
+    Ok(out)
+}
+
 pub fn chat_to_response(v: &Value, to: Format) -> Result<Value> {
     if to == Format::Chat {
         return Ok(v.clone());
+    }
+    if to == Format::Completions {
+        return chat_to_completions_response(v);
+    }
+    if matches!(to, Format::Embeddings | Format::Images) {
+        return Err(ApiError::new(
+            400,
+            "This format is a client format; native providers use pass-through",
+        ));
     }
     if v["choices"].as_array().is_none_or(|a| a.is_empty()) {
         return Err(ApiError::new(502, "Upstream response has no choices"));
@@ -576,6 +845,160 @@ mod tests {
                 .unwrap_err()
                 .status,
             502
+        );
+    }
+    #[test]
+    fn completions_translation_both_ways() {
+        let v =
+            json!({"model":"m","prompt":"Say hi","max_tokens":10,"temperature":0.5,"stream":true});
+        let c = completions_to_chat(&v).unwrap();
+        assert_eq!(c["messages"][0]["role"], "user");
+        assert_eq!(c["messages"][0]["content"], "Say hi");
+        assert_eq!(c["max_tokens"], 10);
+        assert!(c.get("prompt").is_none());
+        let messages = chat_to_request(&c, Format::Messages).unwrap();
+        assert_eq!(messages["messages"][0]["content"][0]["text"], "Say hi");
+        let responses = chat_to_request(&c, Format::Responses).unwrap();
+        assert_eq!(responses["input"][0]["content"], "Say hi");
+        let gemini = crate::providers::gemini::request(&c).unwrap();
+        assert_eq!(gemini["contents"][0]["parts"][0]["text"], "Say hi");
+        let upstream = json!({"id":"cmpl-1","model":"m","created":123,"choices":[{"message":{"content":"hello","reasoning_content":"hidden"},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}});
+        let out = chat_to_completions_response(&upstream).unwrap();
+        assert_eq!(out["object"], "text_completion");
+        assert_eq!(out["choices"][0]["text"], "hello");
+        assert_eq!(out["choices"][0]["finish_reason"], "stop");
+        assert_eq!(out["usage"]["total_tokens"], 7);
+        assert_eq!(out["created"], 123);
+        assert!(!out.to_string().contains("hidden"));
+        let length = chat_to_completions_response(
+            &json!({"choices":[{"message":{"content":"x"},"finish_reason":"length"}],"usage":{}}),
+        )
+        .unwrap();
+        assert_eq!(length["choices"][0]["finish_reason"], "length");
+        assert_eq!(
+            chat_to_completions_response(&json!({"choices":[]}))
+                .unwrap_err()
+                .status,
+            502
+        );
+        let native = json!({"id":"c1","object":"text_completion","model":"up","choices":[{"text":"keep","finish_reason":"stop"}],"usage":{"prompt_tokens":1},"vendor":{"a":1}});
+        assert_eq!(
+            response(&native, Format::Completions, Format::Completions).unwrap(),
+            native
+        );
+        let as_chat = response_to_chat(&native, Format::Completions).unwrap();
+        assert_eq!(as_chat["choices"][0]["message"]["content"], "keep");
+    }
+    #[test]
+    fn completions_rejections_are_explicit() {
+        for (body, needle) in [
+            (r#"{"model":"m","prompt":["a","b"]}"#, "array prompts"),
+            (r#"{"model":"m"}"#, "prompt is required"),
+            (r#"{"model":"m","prompt":42}"#, "prompt must be a string"),
+            (r#"{"model":"m","prompt":"x","echo":true}"#, "echo"),
+            (r#"{"model":"m","prompt":"x","logprobs":5}"#, "logprobs"),
+            (r#"{"model":"m","prompt":"x","best_of":2}"#, "best_of"),
+            (r#"{"model":"m","prompt":"x","suffix":"tail"}"#, "suffix"),
+        ] {
+            let e = Envelope::parse(body).unwrap();
+            let err = e.validate_completions().unwrap_err();
+            assert_eq!(err.status, 400, "{body}");
+            assert!(err.message.contains(needle), "{body}: {}", err.message);
+            let v: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(completions_to_chat(&v).unwrap_err().status, 400, "{body}");
+        }
+        let ok = Envelope::parse(
+            r#"{"model":"m","prompt":"x","echo":false,"logprobs":null,"best_of":1,"suffix":null}"#,
+        )
+        .unwrap();
+        ok.validate_completions().unwrap();
+        let v: Value = serde_json::from_str(r#"{"model":"m","prompt":"x","n":2}"#).unwrap();
+        let err = completions_to_chat(&v).unwrap_err();
+        assert_eq!(err.status, 400);
+        assert!(err.message.contains("n > 1"), "{}", err.message);
+    }
+    #[test]
+    fn embeddings_and_images_validation() {
+        assert_eq!(Format::Embeddings.path(), "/embeddings");
+        assert_eq!(Format::Images.path(), "/images/generations");
+        for body in [
+            r#"{"model":"m","input":"hello"}"#,
+            r#"{"model":"m","input":["a","b"],"dimensions":128}"#,
+            r#"{"model":"m","input":[[1,2],[3,4]]}"#,
+        ] {
+            Envelope::parse(body)
+                .unwrap()
+                .validate_embeddings()
+                .unwrap();
+        }
+        for body in [
+            r#"{"model":"m"}"#,
+            r#"{"model":"m","input":""}"#,
+            r#"{"model":"m","input":[]}"#,
+            r#"{"model":"m","input":"x","dimensions":0}"#,
+            r#"{"model":"m","input":"x","stream":true}"#,
+        ] {
+            assert_eq!(
+                Envelope::parse(body)
+                    .unwrap()
+                    .validate_embeddings()
+                    .unwrap_err()
+                    .status,
+                400,
+                "{body}"
+            );
+        }
+        Envelope::parse(r#"{"model":"m","prompt":"a cat"}"#)
+            .unwrap()
+            .validate_images()
+            .unwrap();
+        for body in [
+            r#"{"model":"m"}"#,
+            r#"{"model":"m","prompt":""}"#,
+            r#"{"model":"m","prompt":5}"#,
+            r#"{"model":"m","prompt":"x","stream":true}"#,
+        ] {
+            assert_eq!(
+                Envelope::parse(body)
+                    .unwrap()
+                    .validate_images()
+                    .unwrap_err()
+                    .status,
+                400,
+                "{body}"
+            );
+        }
+    }
+    #[test]
+    #[ignore = "profiling scenario; run: cargo test --release --lib profiling_ -- --ignored --nocapture"]
+    fn profiling_near_translate_limit() {
+        use std::{hint::black_box, time::Instant};
+        let filler = "x".repeat(250_000);
+        let messages = json!({"model":"m","max_tokens":64,"messages":[{"role":"user","content":filler},{"role":"assistant","content":"ok"},{"role":"user","content":"continue"}]});
+        assert!(messages.to_string().len() <= 262_144);
+        let start = Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..200 {
+            let chat = request_to_chat(black_box(&messages), Format::Messages).unwrap();
+            let out = chat_to_request(&chat, Format::Responses).unwrap();
+            sink += out.to_string().len();
+        }
+        println!(
+            "profiling translate Messages->Responses near 256 KiB: 200 iterations in {:?} (sink={sink})",
+            start.elapsed()
+        );
+        let completions = json!({"model":"m","prompt":filler,"max_tokens":64});
+        assert!(completions.to_string().len() <= 262_144);
+        let start = Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..200 {
+            let chat = completions_to_chat(black_box(&completions)).unwrap();
+            let out = chat_to_request(&chat, Format::Messages).unwrap();
+            sink += out.to_string().len();
+        }
+        println!(
+            "profiling translate Completions->Messages near 256 KiB: 200 iterations in {:?} (sink={sink})",
+            start.elapsed()
         );
     }
 }

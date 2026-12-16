@@ -15,6 +15,58 @@ pub fn format(p: &Provider) -> Format {
     }
 }
 
+pub fn target_format(p: &Provider, client: Format) -> Format {
+    if matches!(
+        client,
+        Format::Completions | Format::Embeddings | Format::Images
+    ) && matches!(
+        p.kind,
+        ProviderType::OpenaiCompat | ProviderType::CustomOpenai
+    ) {
+        client
+    } else {
+        format(p)
+    }
+}
+
+pub fn endpoint_for(p: &Provider, model: &str, streaming: bool, target: Format) -> String {
+    let base = p.base_url.trim_end_matches('/');
+    match target {
+        Format::Completions | Format::Embeddings | Format::Images => {
+            format!("{base}{}", target.path())
+        }
+        _ => endpoint(p, model, streaming),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pass_through_targets_only_for_openai_compat() {
+        let p: Provider = serde_json::from_value(serde_json::json!({"id":"p","type":"openai_compat","base_url":"https://example.org/v1","models":[{"id":"m"}]})).unwrap();
+        assert_eq!(target_format(&p, Format::Completions), Format::Completions);
+        assert_eq!(target_format(&p, Format::Embeddings), Format::Embeddings);
+        assert_eq!(target_format(&p, Format::Images), Format::Images);
+        assert_eq!(target_format(&p, Format::Chat), Format::Chat);
+        assert_eq!(
+            endpoint_for(&p, "m", false, Format::Embeddings),
+            "https://example.org/v1/embeddings"
+        );
+        assert_eq!(
+            endpoint_for(&p, "m", false, Format::Images),
+            "https://example.org/v1/images/generations"
+        );
+        assert_eq!(
+            endpoint_for(&p, "m", false, Format::Completions),
+            "https://example.org/v1/completions"
+        );
+        let a: Provider = serde_json::from_value(serde_json::json!({"id":"a","type":"anthropic","base_url":"https://example.org/v1","models":[{"id":"m"}]})).unwrap();
+        assert_eq!(target_format(&a, Format::Completions), Format::Messages);
+        assert_eq!(target_format(&a, Format::Embeddings), Format::Messages);
+    }
+}
+
 pub fn endpoint(p: &Provider, model: &str, streaming: bool) -> String {
     let base = p.base_url.trim_end_matches('/');
     match p.kind {

@@ -35,6 +35,12 @@ fn protocol(path: &str) -> Format {
         Format::Messages
     } else if path == "/v1/responses" {
         Format::Responses
+    } else if path == "/v1/completions" {
+        Format::Completions
+    } else if path == "/v1/embeddings" {
+        Format::Embeddings
+    } else if path == "/v1/images/generations" {
+        Format::Images
     } else {
         Format::Chat
     }
@@ -149,6 +155,9 @@ async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
     }
     if ![
         "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/embeddings",
+        "/v1/images/generations",
         "/v1/messages",
         "/v1/messages/count_tokens",
         "/v1/responses",
@@ -188,6 +197,16 @@ async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
     if search.as_deref() == Some("auto") && envelope.stream {
         return Err(ApiError::new(400, "search=auto requires stream=false"));
     }
+    if matches!(
+        from,
+        Format::Completions | Format::Embeddings | Format::Images
+    ) && search.as_deref() == Some("auto")
+    {
+        return Err(ApiError::new(
+            400,
+            format!("search is not supported for {path}"),
+        ));
+    }
     if search.as_deref() == Some("auto") {
         envelope.needs.tools = true;
     }
@@ -198,7 +217,7 @@ async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
     let session = session.map(|s| format!("{}:{s}", key.id));
     let no_compress = h(&req, "x-anyrouter-no-compress").as_deref() == Some("1");
     let candidates = STATE.with(|s| {
-        s.borrow().candidates(
+        s.borrow_mut().candidates(
             &c,
             &envelope.model,
             &key,
@@ -209,10 +228,36 @@ async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
     })?;
     let requested = envelope.model.clone();
     let streaming = envelope.stream;
+    let passthrough = matches!(from, Format::Embeddings | Format::Images);
+    if passthrough
+        && !candidates.iter().any(|(p, _)| {
+            matches!(
+                p.kind,
+                ProviderType::OpenaiCompat | ProviderType::CustomOpenai
+            )
+        })
+    {
+        return Err(ApiError::new(
+            503,
+            if from == Format::Embeddings {
+                "No openai_compat model with embeddings support is available"
+            } else {
+                "No openai_compat model with image generation support is available"
+            },
+        ));
+    }
     let mut last = ApiError::new(503, "No usable provider key");
     let mut attempts = 0;
     let commit = Commit::default();
     for (p, m) in candidates {
+        if passthrough
+            && !matches!(
+                p.kind,
+                ProviderType::OpenaiCompat | ProviderType::CustomOpenai
+            )
+        {
+            continue;
+        }
         let tries = if p.kind == ProviderType::Antigravity || p.keys.is_empty() {
             1
         } else {
@@ -234,7 +279,7 @@ async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
                     break;
                 }
             };
-            let target = providers::format(p);
+            let target = providers::target_format(p, from);
             let prepared = prepare_body(
                 &body,
                 &envelope,
@@ -261,7 +306,7 @@ async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
                     }
                 }
             }
-            let url = providers::endpoint(p, &m.id, streaming);
+            let url = providers::endpoint_for(p, &m.id, streaming, target);
             if Url::parse(&url).map_err(internal)?.origin() == req.url().map_err(internal)?.origin()
             {
                 return Err(ApiError::new(400, "Provider cannot point to this gateway"));
@@ -452,9 +497,25 @@ fn bounded_json(body: &str) -> ApiResult<Value> {
     serde_json::from_str(body).map_err(|_| ApiError::new(400, "Invalid JSON"))
 }
 fn validate_request(body: &str, f: Format, count: bool) -> ApiResult<Envelope<'_>> {
-    let e = Envelope::parse(body)?;
+    let mut e = Envelope::parse(body)?;
     if e.model.is_empty() || e.model.len() > 384 {
         return Err(ApiError::new(400, "Invalid model"));
+    }
+    if f == Format::Completions {
+        e.validate_completions()?;
+        return Ok(e);
+    }
+    if f == Format::Embeddings {
+        e.validate_embeddings()?;
+        e.needs.context = 0;
+        e.needs.embeddings = true;
+        return Ok(e);
+    }
+    if f == Format::Images {
+        e.validate_images()?;
+        e.needs.context = 0;
+        e.needs.image_gen = true;
+        return Ok(e);
     }
     let field = if f == Format::Responses {
         "input"
@@ -633,6 +694,7 @@ fn list_models(c: &Config, key: &GatewayKey, url: &Url) -> ApiResult<Response> {
             ("vision", m.capabilities.vision),
             ("tools", m.capabilities.tools),
             ("imageGen", m.capabilities.image_gen),
+            ("embeddings", m.capabilities.embeddings),
         ] {
             if query.get(name).is_some_and(|v| match v.as_ref() {
                 "true" => cap != Some(true),

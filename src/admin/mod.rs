@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, GatewayKey, Provider, ProviderKey},
+    config::{ComboStrategy, Config, GatewayKey, Provider, ProviderKey},
     error::{ApiError, Result},
 };
 use serde_json::{Value, json};
@@ -62,6 +62,12 @@ pub fn read(c: &Config, parts: &[&str]) -> Result<Value> {
             .ok_or_else(|| ApiError::new(404, "Key not found")),
         ["aliases"] => Ok(json!(c.aliases)),
         ["combos"] => Ok(json!(c.combos)),
+        ["combo-strategies"] => Ok(json!(c.combo_strategies)),
+        ["combo-strategies", id] => c
+            .combo_strategies
+            .get(*id)
+            .map(|v| json!(v))
+            .ok_or_else(|| ApiError::new(404, "Combo strategy not found")),
         ["aliases", id] => c
             .aliases
             .get(*id)
@@ -180,8 +186,19 @@ pub fn mutate(current: &Config, method: &str, parts: &[&str], value: Value) -> R
                 if c.combos.remove(*id).is_none() {
                     return Err(ApiError::new(404, "Combo not found"));
                 }
+                c.combo_strategies.remove(*id);
             } else {
                 c.combos.insert((*id).into(), decode(value)?);
+            }
+        }
+        ["combo-strategies", id] => {
+            if deleting {
+                if c.combo_strategies.remove(*id).is_none() {
+                    return Err(ApiError::new(404, "Combo strategy not found"));
+                }
+            } else {
+                c.combo_strategies
+                    .insert((*id).into(), decode::<ComboStrategy>(value)?);
             }
         }
         _ => return Err(ApiError::new(404, "Admin route not found")),
@@ -231,6 +248,24 @@ mod tests {
             );
         }
         assert!(c.resolve("c5").is_err());
+    }
+    #[test]
+    fn combo_strategy_crud_and_cascade() {
+        let c = mutate(&Config::default(), "PUT", &["combos", "rr"], json!(["p/m"]));
+        assert!(c.is_err());
+        let mut c: Config = serde_json::from_value(json!({"providers":[{"id":"p","type":"openai_compat","base_url":"https://example.org/v1","models":[{"id":"m"}]}],"combos":{"rr":["p/m"]}})).unwrap();
+        c = mutate(&c, "PUT", &["combo-strategies", "rr"], json!("round_robin")).unwrap();
+        assert_eq!(
+            read(&c, &["combo-strategies", "rr"]).unwrap(),
+            json!("round_robin")
+        );
+        assert_eq!(
+            c.combo_strategy("rr").unwrap().1,
+            crate::config::ComboStrategy::RoundRobin
+        );
+        c = mutate(&c, "DELETE", &["combos", "rr"], json!(null)).unwrap();
+        assert!(c.combo_strategies.is_empty());
+        assert!(read(&c, &["combo-strategies", "rr"]).is_err());
     }
     #[test]
     fn crud_and_masking() {
