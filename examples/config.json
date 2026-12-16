@@ -1,0 +1,25 @@
+{
+  "config_version": 1,
+  "providers": [
+    {
+      "id": "openai",
+      "type": "openai_compat",
+      "base_url": "https://api.openai.com/v1",
+      "keys": [{ "id": "primary", "secret": "OPENAI_API_KEY", "enabled": true }],
+      "models": [{ "id": "YOUR_MODEL_ID", "capabilities": {} }]
+    }
+  ],
+  "aliases": { "default": "openai/YOUR_MODEL_ID" },
+  "combos": {},
+  "gateway_keys": [
+    {
+      "id": "main",
+      "label": "Local clients",
+      "secret": "GATEWAY_KEY",
+      "enabled": true,
+      "rate_limit": 60,
+      "allowed_models": ["default"],
+      "token_saver": true
+    }
+  ]
+}
