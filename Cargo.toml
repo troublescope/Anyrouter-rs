@@ -14,7 +14,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 url = "2"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-worker = "0.9"
+worker = { version = "0.9", features = ["d1"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"

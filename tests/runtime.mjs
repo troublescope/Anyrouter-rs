@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
 import { webcrypto } from 'node:crypto';
 
 const mock = `
@@ -90,6 +91,15 @@ const config = {
   gateway_keys:[{id:'g',label:'test',secret:'GATEWAY_KEY',rate_limit:200,token_saver:true},{id:'limited',label:'limited',secret:'GATEWAY_KEY2',rate_limit:2,allowed_models:['good/m'],token_saver:true}]
 };
 
+// Apply the real migration so the tests cannot drift from the deployed schema.
+// exec() splits on newlines here, so run each statement with prepare() instead.
+const d1For = async mf => {
+  const d1 = await mf.getD1Database('DB');
+  const sql = readFileSync(resolve('migrations/0001_provider_keys.sql'), 'utf8');
+  for (const statement of sql.split(';').map(s => s.trim()).filter(Boolean)) await d1.prepare(statement).run();
+  return d1;
+};
+
 test('encryption secret validation preserves binding-only configurations', async t => {
   const value='stored-provider-1234';
   const nonce=webcrypto.getRandomValues(new Uint8Array(12));
@@ -100,25 +110,25 @@ test('encryption secret validation preserves binding-only configurations', async
     await t.test(name,async()=>{
       const mf=new Miniflare(convertV4MiniflareOptions({workers:[{
         name:'gateway',modulesRoot:resolve('build'),modules:[{type:'ESModule',path:resolve('build/index.js')},{type:'CompiledWasm',path:resolve('build/index_bg.wasm')}],
-        compatibilityDate:'2026-12-16',kvNamespaces:['CONFIG'],bindings:{ADMIN_KEY:'admin-test',GATEWAY_KEY:'gateway-test',UPSTREAM_KEY:'upstream-test',...(secret===undefined?{}:{ENCRYPTION_KEY:secret})},outboundService:'mock'
+        compatibilityDate:'2026-12-16',kvNamespaces:['CONFIG'],d1Databases:['DB'],bindings:{ADMIN_KEY:'admin-test',GATEWAY_KEY:'gateway-test',UPSTREAM_KEY:'upstream-test',...(secret===undefined?{}:{ENCRYPTION_KEY:secret})},outboundService:'mock'
       },{name:'mock',modules:true,script:mock,compatibilityDate:'2026-12-16'}]}));
       try {
-        const kv=await mf.getKVNamespace('CONFIG');
+        const kv=await mf.getKVNamespace('CONFIG');const d1=await d1For(mf);
         await kv.put('config',JSON.stringify({...config,providers:[provider('secure','encrypted.example')],gateway_keys:[config.gateway_keys[0]],aliases:{},combos:{},combo_strategies:{}}));
         const request=()=>mf.dispatchFetch('https://gateway.example/v1/chat/completions',{method:'POST',headers:{authorization:'Bearer gateway-test','content-type':'application/json'},body:JSON.stringify({model:'secure/m',messages:[{role:'user',content:'hi'}]})});
         const legacy=await request();assert.equal(legacy.status,200);assert.equal((await legacy.json()).choices[0].message.content,'binding');
         if (name!=='wrong key') {
           const added=await mf.dispatchFetch('https://gateway.example/admin/providers/secure/keys',{method:'POST',headers:{authorization:'Bearer admin-test','content-type':'application/json'},body:JSON.stringify({label:'k',value})});
           assert.equal(added.status,503);const error=await added.text();assert.ok(!error.includes(value));if(secret) assert.ok(!error.includes(secret));
-          assert.equal(await kv.get('provider-keys:secure'),null);
+          assert.equal((await d1.prepare('SELECT COUNT(*) AS n FROM provider_keys WHERE provider = ?').bind('secure').first()).n,0);
         }
-        await kv.put('provider-keys:secure',JSON.stringify(stored));
+        for (const k of stored) await d1.prepare('INSERT OR REPLACE INTO provider_keys (provider,label,enabled,masked,nonce,ciphertext,updated_at) VALUES (?,?,?,?,?,?,?)').bind('secure',k.label,k.enabled?1:0,k.masked,k.nonce,k.ciphertext,Date.now()).run();
         // An admin change invalidates the cached negative result without decrypting it.
         const changed=await mf.dispatchFetch('https://gateway.example/admin/providers/secure/keys/k',{method:'PATCH',headers:{authorization:'Bearer admin-test','content-type':'application/json'},body:'{"enabled":true}'});
         assert.equal(changed.status,200);await changed.text();
         const failed=await request();assert.equal(failed.status,503);assert.ok(!(await failed.text()).includes(value));
         if(name==='missing') {
-          await kv.put('provider-keys:secure','x'.repeat(256*1024+1));
+          await d1.prepare("UPDATE provider_keys SET ciphertext = ? WHERE provider = 'secure' AND label = 'k'").bind('A'.repeat(5501)).run();
           const oversized=await request();assert.equal(oversized.status,503);await oversized.text();
         }
       } finally { await mf.dispose(); }
@@ -129,10 +139,11 @@ test('encryption secret validation preserves binding-only configurations', async
 test('WASM gateway in workerd', async t => {
   const mf = new Miniflare(convertV4MiniflareOptions({workers:[{
     name:'gateway',modulesRoot:resolve('build'),modules:[{type:'ESModule',path:resolve('build/index.js')},{type:'CompiledWasm',path:resolve('build/index_bg.wasm')}],
-    compatibilityDate:'2026-12-16',kvNamespaces:['CONFIG'],bindings:{ADMIN_KEY:'admin-test',GATEWAY_KEY:'gateway-test',GATEWAY_KEY2:'gateway-two',UPSTREAM_KEY:'upstream-test',FIRECRAWL_API_KEY:'firecrawl-test',OAUTH_CLIENT:'client-test',OAUTH_REFRESH:'refresh-test',ENCRYPTION_KEY:Buffer.alloc(32,7).toString('base64')},outboundService:'mock'
+    compatibilityDate:'2026-12-16',kvNamespaces:['CONFIG'],d1Databases:['DB'],bindings:{ADMIN_KEY:'admin-test',GATEWAY_KEY:'gateway-test',GATEWAY_KEY2:'gateway-two',UPSTREAM_KEY:'upstream-test',FIRECRAWL_API_KEY:'firecrawl-test',OAUTH_CLIENT:'client-test',OAUTH_REFRESH:'refresh-test',ENCRYPTION_KEY:Buffer.alloc(32,7).toString('base64')},outboundService:'mock'
   },{name:'mock',modules:true,script:mock,compatibilityDate:'2026-12-16'}]}));
   t.after(()=>mf.dispose());
   const kv = await mf.getKVNamespace('CONFIG');
+  const d1 = await d1For(mf);
   await kv.put('config',JSON.stringify(config));
   const call = (path, body, headers={}) => mf.dispatchFetch(`https://gateway.example${path}`,{method:body===undefined?'GET':'POST',headers:{authorization:'Bearer gateway-test','content-type':'application/json',...headers},body:body===undefined?undefined:JSON.stringify(body)});
   // Early rejection can close the upload socket; keep these requests out of the shared pool.
@@ -203,13 +214,13 @@ test('WASM gateway in workerd', async t => {
       const denied=await mf.dispatchFetch(`https://gateway.example${path}${suffix}`,{method,headers:{authorization:'Bearer gateway-test','content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
       assert.equal(denied.status,401);assert.ok(!(await denied.text()).includes(value));
     }
-    assert.equal(await kv.get('provider-keys:secure'),null);
+    assert.equal((await d1.prepare('SELECT COUNT(*) AS n FROM provider_keys WHERE provider = ?').bind('secure').first()).n,0);
     const before=await kv.get('config');
     for (const label of ['k','other']) {
       const added=await call(path,{label,value},headers);assert.equal(added.status,200);assert.deepEqual(await added.json(),{label,masked:'********1234'});
     }
     assert.equal(await kv.get('config'),before);
-    const stored=JSON.parse(await kv.get('provider-keys:secure'));
+    const stored=(await d1.prepare('SELECT label,enabled,masked,nonce,ciphertext FROM provider_keys WHERE provider = ? ORDER BY id').bind('secure').all()).results;
     assert.equal(stored.length,2);assert.ok(!JSON.stringify(stored).includes(value));
     assert.notEqual(stored[0].nonce,stored[1].nonce);assert.notEqual(stored[0].ciphertext,stored[1].ciphertext);
     const encryptionKey=await webcrypto.subtle.importKey('raw',Buffer.alloc(32,7),'AES-GCM',false,['decrypt']);
@@ -227,11 +238,11 @@ test('WASM gateway in workerd', async t => {
     const invalidImport=await call('/admin/import',rawImport,headers);assert.equal(invalidImport.status,400);assert.ok(!(await invalidImport.text()).includes(value));
     const invalid=await call(path,{label:'bad',value:'private\r\nheader'},headers);assert.equal(invalid.status,400);assert.ok(!(await invalid.text()).includes('private'));
     const duplicate=await call(path,{label:'k',value},headers);assert.equal(duplicate.status,409);await duplicate.text();
-    // A changed KV value must not be read on the warm request path.
+    // A changed D1 row must not be read on the warm request path.
     const tampered=structuredClone(stored);tampered[0].ciphertext='A'.repeat(tampered[0].ciphertext.length);
-    await kv.put('provider-keys:secure',JSON.stringify(tampered));
+    await d1.prepare("UPDATE provider_keys SET ciphertext = ? WHERE provider = 'secure' AND label = 'k'").bind(tampered[0].ciphertext).run();
     assert.equal(await request(),'encrypted');
-    assert.deepEqual(JSON.parse(await kv.get('provider-keys:secure')),tampered);
+    assert.equal((await d1.prepare("SELECT ciphertext FROM provider_keys WHERE provider = 'secure' AND label = 'k'").first()).ciphertext,tampered[0].ciphertext);
     const refresh=await change('PATCH','other',{enabled:true});assert.equal(refresh.status,200);await refresh.text();
     const corrupt=await call('/v1/chat/completions',chat('secure/m'));assert.equal(corrupt.status,503);assert.ok(!(await corrupt.text()).includes(value));
     // Delete the corrupt key without needing to decrypt it; the other key still works.
@@ -349,7 +360,8 @@ test('WASM gateway in workerd', async t => {
     const added=await call('/admin/providers/ttl/keys',{label:'primary',value},headers);assert.equal(added.status,200);await added.text();
     const request=()=>call('/v1/chat/completions',chat('ttl/m'));
     let response=await request();assert.equal(response.status,200);assert.equal((await response.json()).choices[0].message.content,'encrypted');
-    const stored=JSON.parse(await kv.get('provider-keys:ttl'));stored[0].ciphertext='A'.repeat(stored[0].ciphertext.length);await kv.put('provider-keys:ttl',JSON.stringify(stored));
+    const stored=(await d1.prepare("SELECT ciphertext FROM provider_keys WHERE provider = 'ttl' AND label = 'primary'").all()).results;
+    await d1.prepare("UPDATE provider_keys SET ciphertext = ? WHERE provider = 'ttl' AND label = 'primary'").bind('A'.repeat(stored[0].ciphertext.length)).run();
     response=await request();assert.equal(response.status,200);assert.equal((await response.json()).choices[0].message.content,'encrypted');
     await new Promise(resolve=>setTimeout(resolve,45_100));
     response=await request();assert.equal(response.status,503);assert.ok(!(await response.text()).includes(value));

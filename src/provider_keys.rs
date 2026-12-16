@@ -10,6 +10,7 @@ use worker::Env;
 
 const MAX_VALUE: usize = 4096;
 const TTL: u64 = 45_000;
+const DB_BINDING: &str = "DB";
 
 #[wasm_bindgen(inline_js = r#"
 async function key(secret) {
@@ -70,9 +71,6 @@ thread_local! {
 fn failure<T>(_: T) -> ApiError {
     ApiError::new(503, "Provider key storage or encryption unavailable")
 }
-fn storage_id(provider: &str) -> String {
-    format!("provider-keys:{provider}")
-}
 fn aad(provider: &str, label: &str) -> String {
     format!("anyrouter:provider-key:v1:{provider}:{label}")
 }
@@ -92,38 +90,98 @@ fn valid_label(label: &str) -> bool {
 fn public(k: &StoredKey) -> Value {
     json!({"label":k.label,"masked":k.masked,"enabled":k.enabled})
 }
+#[derive(Deserialize)]
+struct KeyRow {
+    label: String,
+    enabled: i64,
+    masked: String,
+    nonce: String,
+    ciphertext: String,
+}
 async fn read(env: &Env, provider: &str) -> Result<Vec<StoredKey>> {
-    let stream = env
-        .kv("CONFIG")
+    let db = env.d1(DB_BINDING).map_err(failure)?;
+    let stmt = db
+        .prepare(
+            "SELECT label, enabled, masked, nonce, ciphertext \
+             FROM provider_keys WHERE provider = ?1 ORDER BY id LIMIT 33",
+        )
+        .bind(&[JsValue::from_str(provider)])
+        .map_err(failure)?;
+    let rows: Vec<KeyRow> = stmt
+        .all()
+        .await
         .map_err(failure)?
-        .get(&storage_id(provider))
-        .stream()
-        .await
+        .results()
         .map_err(failure)?;
-    let Some(stream) = stream else {
-        return Ok(Vec::new());
-    };
-    let mut response =
-        worker::Response::from_body(worker::ResponseBody::Stream(stream)).map_err(failure)?;
-    let value = crate::runtime::response_json(&mut response, 256 * 1024)
-        .await
-        .map_err(failure)?;
-    let keys: Vec<StoredKey> = serde_json::from_value(value).map_err(failure)?;
-    if keys.len() > 32
-        || keys.iter().any(|k| {
-            !valid_label(&k.label)
-                || k.nonce.len() != 16
-                || k.ciphertext.len() > 5500
-                || k.masked.len() != 12
+    if rows.len() > 32 {
+        return Err(failure(()));
+    }
+    let keys: Vec<StoredKey> = rows
+        .into_iter()
+        .map(|k| StoredKey {
+            label: k.label,
+            enabled: k.enabled != 0,
+            masked: k.masked,
+            nonce: k.nonce,
+            ciphertext: k.ciphertext,
         })
-        || keys
-            .iter()
-            .enumerate()
-            .any(|(i, k)| keys[..i].iter().any(|old| old.label == k.label))
-    {
+        .collect();
+    if keys.iter().any(|k| {
+        !valid_label(&k.label)
+            || k.nonce.len() != 16
+            || k.ciphertext.len() > 5500
+            || k.masked.len() != 12
+    }) {
         return Err(failure(()));
     }
     Ok(keys)
+}
+async fn insert(env: &Env, provider: &str, k: &StoredKey) -> Result<()> {
+    let db = env.d1(DB_BINDING).map_err(failure)?;
+    let stmt = db
+        .prepare(
+            "INSERT INTO provider_keys \
+             (provider, label, enabled, masked, nonce, ciphertext, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .bind(&[
+            JsValue::from_str(provider),
+            JsValue::from_str(&k.label),
+            JsValue::from_f64(if k.enabled { 1.0 } else { 0.0 }),
+            JsValue::from_str(&k.masked),
+            JsValue::from_str(&k.nonce),
+            JsValue::from_str(&k.ciphertext),
+            JsValue::from_f64(worker::Date::now().as_millis() as f64),
+        ])
+        .map_err(failure)?;
+    stmt.run().await.map_err(failure)?;
+    Ok(())
+}
+async fn remove(env: &Env, provider: &str, label: &str) -> Result<()> {
+    let db = env.d1(DB_BINDING).map_err(failure)?;
+    let stmt = db
+        .prepare("DELETE FROM provider_keys WHERE provider = ?1 AND label = ?2")
+        .bind(&[JsValue::from_str(provider), JsValue::from_str(label)])
+        .map_err(failure)?;
+    stmt.run().await.map_err(failure)?;
+    Ok(())
+}
+async fn enable(env: &Env, provider: &str, label: &str, enabled: bool) -> Result<()> {
+    let db = env.d1(DB_BINDING).map_err(failure)?;
+    let stmt = db
+        .prepare(
+            "UPDATE provider_keys SET enabled = ?1, updated_at = ?2 \
+             WHERE provider = ?3 AND label = ?4",
+        )
+        .bind(&[
+            JsValue::from_f64(if enabled { 1.0 } else { 0.0 }),
+            JsValue::from_f64(worker::Date::now().as_millis() as f64),
+            JsValue::from_str(provider),
+            JsValue::from_str(label),
+        ])
+        .map_err(failure)?;
+    stmt.run().await.map_err(failure)?;
+    Ok(())
 }
 async fn load(env: &Env, provider: &str) -> Result<Rc<CachedKeys>> {
     let now = worker::Date::now().as_millis();
@@ -300,10 +358,12 @@ pub(crate) async fn mutate(
             ciphertext: cipher.ciphertext,
         };
         response = json!({"label":k.label,"masked":k.masked});
-        keys.push(k);
+        insert(env, &p.id, &k).await?;
     } else if let Some(i) = index {
         match method {
             "DELETE" => {
+                let label = keys[i].label.clone();
+                remove(env, &p.id, &label).await?;
                 keys.remove(i);
                 response = json!({"ok":true});
             }
@@ -315,6 +375,7 @@ pub(crate) async fn mutate(
                 }
                 let input: Input = serde_json::from_value(value.clone())
                     .map_err(|_| ApiError::new(400, "Expected enabled boolean"))?;
+                enable(env, &p.id, &keys[i].label, input.enabled).await?;
                 keys[i].enabled = input.enabled;
                 response = public(&keys[i]);
             }
@@ -323,13 +384,6 @@ pub(crate) async fn mutate(
     } else {
         return Ok(None);
     }
-    env.kv("CONFIG")
-        .map_err(failure)?
-        .put(&storage_id(&p.id), &keys)
-        .map_err(failure)?
-        .execute()
-        .await
-        .map_err(failure)?;
     GENERATION.with(|g| {
         let next = g.borrow().wrapping_add(1);
         *g.borrow_mut() = next;

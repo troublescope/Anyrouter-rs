@@ -42,25 +42,28 @@ npm ci
 2. Copy `examples/config.json` to `config.local.json`. Replace `YOUR_MODEL_ID`
    with an actual model on your account. Configuration contains **binding names**,
    not credential values. Set tools/vision/context only from verified metadata.
-3. Seed local KV and run the Worker:
+3. Apply the local D1 migration, seed local KV, and run the Worker:
 
 ```sh
+npx wrangler d1 migrations apply DB --local
 npx wrangler kv key put config --binding CONFIG --local --path config.local.json
 npm run dev
 ```
 
 The local URL is normally `http://localhost:8787`. Wrangler runs the Rust build
-from `wrangler.toml`. Local KV and secrets are independent of deployed resources.
+from `wrangler.toml`. Local KV, D1, and secrets are independent of deployed resources.
 
 ## Deploy
 
 ```sh
 npx wrangler login
 npx wrangler kv namespace create CONFIG
+npx wrangler d1 create anyrouter-rs --binding DB
+npx wrangler d1 migrations apply DB --remote
 ```
 
-Put the returned namespace ID in `wrangler.toml`, replacing
-`REPLACE_WITH_KV_NAMESPACE_ID`. Then seed **remote** configuration:
+Put the returned KV/D1 IDs in `wrangler.toml`, replacing the placeholders. Then
+seed **remote** configuration:
 
 ```sh
 npx wrangler kv key put config --binding CONFIG --remote --path config.local.json
@@ -309,38 +312,52 @@ OAuth/Antigravity credentials continue to use Worker secret bindings.
 
 AES-256-GCM runs in WebCrypto with a fresh random 96-bit nonce and a 128-bit
 authentication tag per key; provider ID and label are authenticated additional
-data. KV stores ciphertext and metadata in `provider-keys:<provider-id>`, separate
-from `config`. Config/export/import contain neither ciphertext nor plaintext;
-import does not overwrite the encrypted key store. Config backups alone cannot
-restore provider credentials. Keep original provider credentials in a protected
-secret manager. Deleting/recreating a provider with the same ID reuses its
-separately stored keys; delete those keys first when retiring a provider.
+data. D1 stores ciphertext and metadata in the `provider_keys` table (see
+`migrations/0001_provider_keys.sql`), separate from the non-secret `config` in KV.
+Config/export/import contain neither ciphertext nor plaintext; import does not
+overwrite the encrypted key store. Config backups alone cannot restore provider
+credentials. Keep original provider credentials in a protected secret manager.
+Deleting/recreating a provider with the same ID reuses its separately stored
+keys; delete those keys first when retiring a provider.
 
 Enabled encrypted keys take priority as a pool, using the existing round-robin
 and cooldown logic. When none are enabled, resolution falls back to configured
 legacy bindings. A stored label shadows the same legacy ID even while disabled;
-delete it to restore that binding. Encryption/decryption or KV failures return
+delete it to restore that binding. Encryption/decryption or D1 failures return
 a generic error rather than silently switching credentials. Isolate memory
 caches decrypted keys **and missing/disabled entries for 45 seconds**. Warm
-requests do not read KV; cache refresh performs reads/decryption, never writes.
-Admin mutations invalidate this isolate's cache. Other isolates and KV edge
-caches remain eventually consistent, so revocation is not instantaneous. Use
-provider-side revocation when immediate invalidation is required. Serialize
-admin writes and space writes to the same provider at least a second apart.
+requests do not query D1; cache refresh performs reads/decryption, never writes.
+Admin create/update/delete purges this isolate's cache immediately. Other
+isolates keep their cached copy until the TTL expires, so revocation is not
+instantaneous across isolates; use provider-side revocation when immediate
+invalidation is required. Serialize admin writes to the same provider.
+
+**Migrating existing KV ciphertext to D1:** apply the D1 migration first, then
+run the one-time copy (it leaves `provider-keys:*` KV entries intact as a
+rollback copy and prints only provider/label counts):
+
+```sh
+npx wrangler d1 migrations apply DB --remote
+npm run migrate:keys
+```
+
+After verifying `/admin/providers/:id/keys` and a provider test, delete the old
+`provider-keys:*` KV entries manually. The migration script never logs values,
+ciphertext, or nonces.
 
 **Rotating `ENCRYPTION_KEY`:** there is one encryption key, no automatic rewrap
 or old-key fallback. Do not replace it while old ciphertext is still in use:
 old entries become undecryptable (and cached plaintext may work temporarily).
 For a controlled rotation, retain all original provider values securely, prepare
 working legacy bindings or a maintenance window, delete encrypted entries while
-the old key is active, and wait for propagation/cache expiry. Set a new random
+the old key is active, and wait for cache expiry. Set a new random
 `ENCRYPTION_KEY`, then POST each original value again and test each provider.
 Allow for propagation before removing temporary bindings or the old-key backup.
 If originals are unavailable, reissue credentials at the provider first. Losing
 the encryption key makes ciphertext unrecoverable; compromising it together
-with KV access exposes all stored values. Plaintext exists in isolate memory
+with D1 access exposes all stored values. Plaintext exists in isolate memory
 and is sent only to the configured upstream; use trusted provider URLs and keep
-`ADMIN_KEY`, KV access, and Worker deployment access restricted.
+`ADMIN_KEY`, D1 access, and Worker deployment access restricted.
 
 ## Web tools and Token Saver
 
@@ -429,7 +446,7 @@ npm run test:runtime
 npm run deploy -- --dry-run
 ```
 
-The workerd suite loads compiled WASM with KV and a mock upstream. It checks auth,
+The workerd suite loads compiled WASM with KV, D1, and a mock upstream. It checks auth,
 CORS, native fields, HTTP/SSE fallback, translation, legacy completions,
 embeddings/images pass-through and gating, combo round-robin, dedicated
 xingchi/jarvis/agentrouter/freepi adapters, malformed upstream handling,
@@ -440,7 +457,8 @@ heartbeat behavior. It requires no live secrets.
 
 This is a backend port of the core gateway flow, not full feature parity with the
 TypeScript reference at `7ae81451ccf7a4c4f33e692a4b854c551540b607`.
-There is no dashboard, D1 usage/billing ledger, MCP, proxy transport, or
+There is no dashboard, D1 usage/billing ledger (D1 stores only encrypted provider
+keys), MCP, proxy transport, or
 weighted/fastest/cheapest routing (combo strategies are `ordered` and
 `round_robin` only). Embeddings and images are `openai_compat` pass-through
 only, with no translation or streaming. The dedicated `xingchi`, `jarvis`,
@@ -456,4 +474,5 @@ disconnect behavior, and production CPU/memory limits require deployment testing
 
 References: [Workers limits](https://developers.cloudflare.com/workers/platform/limits/),
 [KV limits](https://developers.cloudflare.com/kv/platform/limits/),
+[D1 limits](https://developers.cloudflare.com/d1/platform/limits/),
 [Worker secrets](https://developers.cloudflare.com/workers/configuration/secrets/).

@@ -14,6 +14,12 @@ command = "worker-build --release"
 binding = "CONFIG"
 id = "27310478616a4111b652a5d0c238249a"
 
+[[d1_databases]]
+binding = "DB"
+database_name = "anyrouter-rs"
+database_id = "0850c724-361f-46dd-8291-4be9e2802246"
+migrations_dir = "migrations"
+
 [observability]
 enabled = true
 head_sampling_rate = 0.01
