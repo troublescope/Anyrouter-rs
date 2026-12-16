@@ -157,13 +157,21 @@ async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
         return Response::ok(webfetch_skill(&origin)).map_err(internal);
     }
     if path.starts_with("/admin/") {
-        limiter::rate("admin:all", 120, now())?;
         let a = h(&req, "authorization");
         let x = h(&req, "x-api-key");
-        let supplied = auth::credential(a.as_deref(), x.as_deref())?;
-        if !auth::constant_eq(supplied, &transport::secret(env, "ADMIN_KEY")?) {
+        let supplied = match auth::credential(a.as_deref(), x.as_deref()) {
+            Ok(supplied) => supplied,
+            Err(error) => {
+                limiter::rate("admin:auth-failed", 60, now())?;
+                return Err(error);
+            }
+        };
+        let admin_secret = transport::secret(env, "ADMIN_KEY")?;
+        if !auth::constant_eq(supplied, &admin_secret) {
+            limiter::rate("admin:auth-failed", 60, now())?;
             return Err(ApiError::new(401, "Invalid admin key"));
         }
+        limiter::rate("admin:all", 600, now())?;
         let c = config::store::load(env).await.map_err(internal)?;
         STATE.with(|s| s.borrow_mut().prune(&c));
         return admin_api(req, env, c).await;

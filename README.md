@@ -427,8 +427,10 @@ only in page memory (never in a URL, cookie, storage, log, or page text), is sen
 `Authorization: Bearer …` on each request, and is cleared from the input and from
 memory after submit and on Lock. Because it is memory-only, reloading the page asks
 for the key again. Every call still goes through the normal admin path, so the
-`admin:all` rate limit and failed-auth handling cover brute-force attempts from this
-page, and a wrong or missing key returns `401` without disclosing anything. The list
+separate admin rate limits cover this page: successful admin requests use
+`admin:all` (600/minute per isolate), while failed admin authentication uses
+`admin:auth-failed` (60/minute per isolate). A wrong or missing key returns `401`
+without disclosing anything. The list
 is loaded once on connect and on an explicit Refresh click; there is no polling.
 Keys are masked server-side (`********` plus the last four characters), so the page
 never receives or shows a full value, including right after adding one.
