@@ -1090,6 +1090,9 @@ async fn admin_api(mut req: Request, env: &Env, c: Rc<Config>) -> ApiResult<Resp
                 let id = gateway_key_id(id)?;
                 (200, gateway_keys::rotate(env, id).await?)
             }
+            ["gateway-keys", action] if method == "POST" && *action == "bulk-delete" => {
+                (200, gateway_keys::bulk_delete(env, &value).await?)
+            }
             ["gateway-keys"] => return Err(ApiError::new(405, "Use POST on gateway keys")),
             ["gateway-keys", _] => {
                 return Err(ApiError::new(

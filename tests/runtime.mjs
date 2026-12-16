@@ -255,7 +255,7 @@ test('WASM gateway in workerd', async t => {
     const admin=(method,path,body)=>mf.dispatchFetch(`https://gateway.example${path}`,{method,headers,body:body===undefined?undefined:JSON.stringify(body)});
     const gateway=(key,path='/v1/models')=>mf.dispatchFetch(`https://gateway.example${path}`,{headers:{authorization:'Bearer '+key}});
     // Admin endpoints reject missing/gateway credentials before touching D1.
-    for (const [method,path,body] of [['GET','/admin/gateway-keys',undefined],['POST','/admin/gateway-keys',{label:'denied',policy:'g'}],['PATCH','/admin/gateway-keys/1',{enabled:false}],['DELETE','/admin/gateway-keys/1',undefined],['POST','/admin/gateway-keys/1/rotate',{}]]) {
+    for (const [method,path,body] of [['GET','/admin/gateway-keys',undefined],['POST','/admin/gateway-keys',{label:'denied',policy:'g'}],['PATCH','/admin/gateway-keys/1',{enabled:false}],['DELETE','/admin/gateway-keys/1',undefined],['POST','/admin/gateway-keys/1/rotate',{}],['POST','/admin/gateway-keys/bulk-delete',{ids:[1]}]]) {
       for (const auth of [undefined,'Bearer gateway-test']) {
         const denied=await mf.dispatchFetch(`https://gateway.example${path}`,{method,headers:{...(auth?{authorization:auth}:{}),'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
         assert.equal(denied.status,401,`${method} ${path}`);
@@ -306,6 +306,16 @@ test('WASM gateway in workerd', async t => {
     assert.equal((await gateway(futureBody.key)).status,200);
     const nowExpired=await admin('PATCH',`/admin/gateway-keys/${futureBody.id}`,{expires_at:Date.now()-1});assert.equal(nowExpired.status,200);assert.equal((await gateway(futureBody.key)).status,401);
     const cleared=await admin('PATCH',`/admin/gateway-keys/${futureBody.id}`,{expires_at:null});assert.equal(cleared.status,200);assert.equal((await gateway(futureBody.key)).status,200);
+    // Bulk revoke multiple keys in one request and purge their cached lookups.
+    const bulk1=await admin('POST','/admin/gateway-keys',{label:'bulk-1',policy:'g'});assert.equal(bulk1.status,201);const bulk1Body=await bulk1.json();
+    const bulk2=await admin('POST','/admin/gateway-keys',{label:'bulk-2',policy:'g'});assert.equal(bulk2.status,201);const bulk2Body=await bulk2.json();
+    assert.equal((await gateway(bulk1Body.key)).status,200);assert.equal((await gateway(bulk2Body.key)).status,200);
+    const bulkDeleted=await admin('POST','/admin/gateway-keys/bulk-delete',{ids:[bulk1Body.id,bulk2Body.id,999999]});assert.equal(bulkDeleted.status,200);
+    const bulkResult=await bulkDeleted.json();assert.equal(bulkResult.ok,true);assert.equal(bulkResult.deleted,2);
+    assert.equal((await gateway(bulk1Body.key)).status,401);assert.equal((await gateway(bulk2Body.key)).status,401);
+    const afterBulk=await admin('GET','/admin/gateway-keys');const afterBulkList=await afterBulk.json();
+    assert.ok(!afterBulkList.some(item=>item.label==='bulk-1'||item.label==='bulk-2'));
+    const badBulk=await admin('POST','/admin/gateway-keys/bulk-delete',{ids:[]});assert.equal(badBulk.status,400);await badBulk.text();
     // Revoke after a warm cached lookup must be immediate.
     assert.equal((await gateway(key)).status,200);
     const revoked=await admin('DELETE',`/admin/gateway-keys/${body.id}`);assert.equal(revoked.status,200);

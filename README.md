@@ -294,6 +294,8 @@ managed independently of KV config and `wrangler secret put`:
 - `PATCH /admin/gateway-keys/:id` toggles `enabled` and/or changes `policy` or
   `expires_at` (send `null` to clear expiry).
 - `DELETE /admin/gateway-keys/:id` revokes the key by deleting its row.
+- `POST /admin/gateway-keys/bulk-delete` with `{"ids":[1,2]}` revokes up to
+  100 keys in one request (used by the admin UI's bulk revoke control).
 - `POST /admin/gateway-keys/:id/rotate` replaces the hash and returns a new
   plaintext `key` once; the old key stops working immediately on purged isolates.
 
@@ -412,9 +414,9 @@ and is sent only to the configured upstream; use trusted provider URLs and keep
 `GET /admin/ui` serves one static HTML page (a Rust `include_str!` constant, inline
 vanilla JS, no framework, no build step, no third-party asset) for adding,
 listing, enabling/disabling, and deleting provider keys, and for creating,
-listing, toggling, and revoking admin-managed gateway client keys. Gateway key
-creation uses a policy dropdown loaded from config, an optional expiry field,
-and a one-time reveal box with a Copy button; the reveal lives only in page
+listing, toggling, bulk-revoking, and revoking admin-managed gateway client keys.
+Gateway key creation uses a policy dropdown loaded from config, an optional expiry
+field, and a one-time reveal box with a Copy button; the reveal lives only in page
 memory/DOM, is never written to storage or the URL, and is cleared on
 navigation, reload, Lock, or a new create. It has no other features: no usage
 dashboard, no billing.

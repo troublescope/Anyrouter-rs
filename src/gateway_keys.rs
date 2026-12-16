@@ -831,6 +831,57 @@ export async function gatewaySha256Hex(value) {
         Ok(json!({"ok":true}))
     }
 
+    pub(crate) async fn bulk_delete(env: &Env, value: &Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Input {
+            ids: Vec<i64>,
+        }
+        let input: Input = serde_json::from_value(value.clone())
+            .map_err(|_| ApiError::new(400, "Invalid gateway key ids"))?;
+        if input.ids.is_empty() || input.ids.len() > MAX_KEYS {
+            return Err(ApiError::new(400, "Invalid gateway key ids"));
+        }
+        let mut ids = input.ids;
+        if ids.iter().any(|id| *id <= 0) {
+            return Err(ApiError::new(400, "Invalid gateway key ids"));
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let list = ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let db = env.d1(DB_BINDING).map_err(failure)?;
+        #[derive(Deserialize)]
+        struct HashRow {
+            key_hash: String,
+        }
+        let rows: Vec<HashRow> = db
+            .prepare(format!(
+                "SELECT key_hash FROM gateway_keys WHERE id IN ({list})"
+            ))
+            .all()
+            .await
+            .map_err(failure)?
+            .results()
+            .map_err(failure)?;
+        if rows.iter().any(|row| !valid_hash(&row.key_hash)) {
+            return Err(failure(()));
+        }
+        let stmt = db
+            .prepare(format!("DELETE FROM gateway_keys WHERE id IN ({list})"))
+            .bind(&[])
+            .map_err(failure)?;
+        stmt.run().await.map_err(failure)?;
+        bump_generation();
+        for row in &rows {
+            purge_hash(&row.key_hash);
+        }
+        Ok(json!({"ok":true,"deleted":rows.len()}))
+    }
+
     pub(crate) async fn rotate(env: &Env, id: i64) -> Result<Value> {
         let mut record = select_by_id(env, id)
             .await?
@@ -864,4 +915,4 @@ export async function gatewaySha256Hex(value) {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) use store::{authenticate, create, delete, get, list, patch, rotate};
+pub(crate) use store::{authenticate, bulk_delete, create, delete, get, list, patch, rotate};
