@@ -7,9 +7,12 @@ name = "anyrouter-rs"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "js-sys",
  "serde",
  "serde_json",
  "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "worker",
 ]
 

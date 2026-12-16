@@ -3,6 +3,8 @@ pub mod auth;
 pub mod config;
 pub mod error;
 pub mod limiter;
+#[cfg(target_arch = "wasm32")]
+mod provider_keys;
 pub mod providers;
 pub mod router;
 pub mod stream;

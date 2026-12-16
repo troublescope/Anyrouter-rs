@@ -16,6 +16,9 @@ url = "2"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 worker = "0.9"
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
 
 [profile.release]
 opt-level = "s"

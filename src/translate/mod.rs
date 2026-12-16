@@ -648,9 +648,27 @@ pub fn stop_to_messages(s: &str) -> &str {
     }
 }
 
+pub(crate) fn normalize_message_reasoning(v: &mut Value) {
+    if let Some(choices) = v["choices"].as_array_mut() {
+        for choice in choices {
+            let message = &mut choice["message"];
+            if message["reasoning"].is_string() {
+                if !message["reasoning_content"].is_string() {
+                    message["reasoning_content"] = message["reasoning"].clone();
+                }
+                if let Some(object) = message.as_object_mut() {
+                    object.remove("reasoning");
+                }
+            }
+        }
+    }
+}
+
 pub fn response_to_chat(v: &Value, from: Format) -> Result<Value> {
     if from == Format::Chat {
-        return Ok(v.clone());
+        let mut v = v.clone();
+        normalize_message_reasoning(&mut v);
+        return Ok(v);
     }
     if from == Format::Gemini {
         return crate::providers::gemini::response(v);
@@ -778,6 +796,19 @@ pub fn chat_to_response(v: &Value, to: Format) -> Result<Value> {
 }
 
 pub fn response(v: &Value, from: Format, to: Format) -> Result<Value> {
+    let valid = v.is_object()
+        && match from {
+            Format::Chat | Format::Completions => v["choices"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_object)),
+            Format::Messages => v["content"].is_array(),
+            Format::Responses => v["output"].is_array(),
+            Format::Embeddings | Format::Images => v["data"].is_array(),
+            Format::Gemini => true,
+        };
+    if !valid {
+        return Err(ApiError::new(502, "Invalid upstream response shape"));
+    }
     if from == to {
         Ok(v.clone())
     } else {
@@ -788,6 +819,21 @@ pub fn response(v: &Value, from: Format, to: Format) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn malformed_native_response_is_not_returned_as_success() {
+        for format in [
+            Format::Chat,
+            Format::Completions,
+            Format::Messages,
+            Format::Responses,
+            Format::Embeddings,
+            Format::Images,
+        ] {
+            for value in [json!([]), json!(1), json!({}), json!({"choices":[1]})] {
+                assert_eq!(response(&value, format, format).unwrap_err().status, 502);
+            }
+        }
+    }
     #[test]
     fn raw_rewrite_preserves_extensions() {
         let body = r#"{ "model": "p/m", "messages":[{"role":"user","content":"ok"}], "vendor":{"abc":42} }"#;

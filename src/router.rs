@@ -2,6 +2,7 @@ use crate::{
     auth,
     config::{Capabilities, ComboStrategy, Config, GatewayKey, Model, Provider},
     error::{ApiError, Result},
+    translate::Format,
 };
 use std::collections::HashMap;
 
@@ -35,6 +36,9 @@ pub struct State {
     health: HashMap<String, Health>,
     sticky: HashMap<String, (String, u64)>,
     combo_rr: HashMap<String, usize>,
+    endpoint_pref: HashMap<(String, String), Format>,
+    freepi_sessions: HashMap<String, (String, u64)>,
+    freepi_counter: u64,
 }
 impl State {
     pub fn healthy(&self, provider: &str, now: u64) -> bool {
@@ -42,6 +46,8 @@ impl State {
     }
     pub fn key<'a>(&mut self, p: &'a Provider, now: u64) -> Option<&'a crate::config::ProviderKey> {
         let h = self.health.entry(p.id.clone()).or_default();
+        h.cooldown
+            .retain(|id, until| *until > now && p.keys.iter().any(|k| &k.id == id));
         for _ in 0..p.keys.len() {
             let i = h.rr % p.keys.len();
             h.rr = h.rr.wrapping_add(1);
@@ -63,11 +69,15 @@ impl State {
         let h = self.health.entry(provider.into()).or_default();
         if status == 429 {
             if let Some(k) = key {
+                h.cooldown.retain(|_, until| *until > now);
+                if h.cooldown.len() >= 32 && !h.cooldown.contains_key(k) {
+                    h.cooldown.clear();
+                }
                 h.cooldown
                     .insert(k.into(), now + retry_after.clamp(1_000, 300_000));
             }
         } else if status >= 500 {
-            h.failures += 1;
+            h.failures = h.failures.saturating_add(1);
             if h.failures >= 3 {
                 h.until = now + 30_000;
             }
@@ -138,10 +148,42 @@ impl State {
         }
         Ok(out)
     }
+    pub fn learned_endpoint(&self, provider: &str, model: &str) -> Option<Format> {
+        self.endpoint_pref
+            .get(&(provider.to_owned(), model.to_owned()))
+            .copied()
+    }
+    pub fn learn_endpoint(&mut self, provider: &str, model: &str, format: Format) {
+        if self.endpoint_pref.len() >= 1024 {
+            self.endpoint_pref.clear();
+        }
+        self.endpoint_pref
+            .insert((provider.to_owned(), model.to_owned()), format);
+    }
+    pub fn freepi_session(&mut self, provider: &str, now: u64) -> String {
+        if let Some((id, expiry)) = self.freepi_sessions.get(provider) {
+            if *expiry > now {
+                return id.clone();
+            }
+        }
+        let counter = self.freepi_counter;
+        self.freepi_counter = self.freepi_counter.wrapping_add(1);
+        let id = crate::providers::freepi::uuid_from_hash(&format!("{provider}:{now}:{counter}"));
+        self.freepi_sessions
+            .insert(provider.to_owned(), (id.clone(), now + 86_400_000));
+        id
+    }
+    pub fn freepi_reset(&mut self, provider: &str) {
+        self.freepi_sessions.remove(provider);
+    }
     pub fn prune(&mut self, c: &Config) {
         self.health
             .retain(|id, _| c.providers.iter().any(|p| &p.id == id));
         self.combo_rr.retain(|name, _| c.combos.contains_key(name));
+        self.endpoint_pref
+            .retain(|(pid, _), _| c.providers.iter().any(|p| &p.id == pid));
+        self.freepi_sessions
+            .retain(|id, _| c.providers.iter().any(|p| &p.id == id));
     }
 }
 
@@ -266,6 +308,29 @@ mod tests {
         let bad: Config =
             serde_json::from_value(json!({"combo_strategies":{"nope":"round_robin"}})).unwrap();
         assert!(bad.validate().is_err());
+    }
+    #[test]
+    fn learned_endpoint_and_freepi_session_state() {
+        let mut s = State::default();
+        assert_eq!(s.learned_endpoint("p", "m"), None);
+        s.learn_endpoint("p", "m", Format::Responses);
+        assert_eq!(s.learned_endpoint("p", "m"), Some(Format::Responses));
+        s.learn_endpoint("p", "m", Format::Chat);
+        assert_eq!(s.learned_endpoint("p", "m"), Some(Format::Chat));
+        let first = s.freepi_session("freepi", 1000);
+        assert_eq!(first.len(), 36);
+        assert_eq!(s.freepi_session("freepi", 2000), first);
+        s.freepi_reset("freepi");
+        let second = s.freepi_session("freepi", 3000);
+        assert_ne!(second, first);
+        let mut expired = State::default();
+        let a = expired.freepi_session("freepi", 0);
+        let b = expired.freepi_session("freepi", 86_400_001);
+        assert_ne!(a, b);
+        let c = config();
+        s.prune(&c);
+        assert_eq!(s.learned_endpoint("p", "m"), Some(Format::Chat));
+        assert!(s.freepi_sessions.is_empty());
     }
     #[test]
     fn needs_require_explicit_embeddings_and_image_gen() {

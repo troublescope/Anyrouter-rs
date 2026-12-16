@@ -84,6 +84,129 @@ pub fn named(name: &str, mut v: Value) -> Vec<u8> {
     format!("event: {name}\ndata: {v}\n\n").into_bytes()
 }
 
+/// Reassemble chat chunks (from a forced-stream upstream) into one completion,
+/// mirroring the TypeScript executor's collectStreamCompletion.
+pub fn collect_chat_completion(chunks: &[Value], model: &str) -> Result<Value> {
+    use std::collections::BTreeMap;
+    let incomplete = || ApiError::new(502, "stream_incomplete: forced stream did not complete");
+    let mut id: Option<String> = None;
+    let mut created: Option<Value> = None;
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut finish: Option<String> = None;
+    let mut usage: Option<Value> = None;
+    let mut tools: BTreeMap<i64, (Option<String>, String, String)> = BTreeMap::new();
+    let mut retained = 0usize;
+    for chunk in chunks {
+        if chunk.get("error").is_some_and(|e| !e.is_null()) {
+            return Err(incomplete());
+        }
+        if id.is_none() {
+            id = chunk["id"].as_str().map(str::to_owned);
+        }
+        if created.is_none() {
+            created = chunk.get("created").cloned();
+        }
+        if let Some(u) = chunk.get("usage").filter(|u| u.is_object()) {
+            let mut merged = usage.take().unwrap_or_else(|| json!({}));
+            for (k, v) in u.as_object().unwrap() {
+                merged[k] = v.clone();
+            }
+            usage = Some(merged);
+        }
+        let Some(choice) = chunk["choices"].as_array().and_then(|a| a.first()) else {
+            continue;
+        };
+        if let Some(f) = choice["finish_reason"].as_str() {
+            finish = Some(f.to_owned());
+        }
+        let delta = &choice["delta"];
+        retained = retained.saturating_add(delta.to_string().len());
+        if retained > 1_048_576 {
+            return Err(ApiError::new(502, "Forced-stream completion exceeds limit"));
+        }
+        if let Some(s) = delta["content"].as_str() {
+            content.push_str(s);
+        }
+        if let Some(s) = delta["reasoning_content"].as_str() {
+            reasoning.push_str(s);
+        } else if let Some(s) = delta["reasoning"].as_str() {
+            reasoning.push_str(s);
+        }
+        if let Some(calls) = delta["tool_calls"].as_array() {
+            for t in calls {
+                let Some(index) = t["index"].as_i64() else {
+                    continue;
+                };
+                if tools.len() >= 128 && !tools.contains_key(&index) {
+                    return Err(ApiError::new(502, "Too many stream tool calls"));
+                }
+                let entry = tools
+                    .entry(index)
+                    .or_insert_with(|| (None, String::new(), String::new()));
+                if let Some(tid) = t["id"].as_str() {
+                    entry.0 = Some(tid.to_owned());
+                }
+                if let Some(name) = t["function"]["name"].as_str() {
+                    entry.1 = name.to_owned();
+                }
+                if let Some(args) = t["function"]["arguments"].as_str() {
+                    entry.2.push_str(args);
+                }
+            }
+        }
+        if content.len() + reasoning.len() > 8 * 1024 * 1024 {
+            return Err(ApiError::new(502, "Forced-stream completion exceeds limit"));
+        }
+    }
+    let Some(id) = id else {
+        return Err(incomplete());
+    };
+    if finish.is_none() {
+        return Err(incomplete());
+    }
+    let calls: Vec<Value> = tools
+        .into_values()
+        .map(|(tid, name, args)| {
+            let mut call = json!({"type":"function","function":{"name":name,"arguments":args}});
+            if let Some(tid) = tid {
+                call["id"] = json!(tid);
+            }
+            call
+        })
+        .collect();
+    let mut message = json!({
+        "role":"assistant",
+        "content": if content.is_empty() && !calls.is_empty() { Value::Null } else { json!(content) },
+    });
+    if !reasoning.is_empty() {
+        message["reasoning_content"] = json!(reasoning);
+    }
+    if !calls.is_empty() {
+        message["tool_calls"] = json!(calls);
+    }
+    let finish_reason = finish.unwrap_or_else(|| "stop".to_owned());
+    let mut out = json!({"id":id,"object":"chat.completion","model":model,"choices":[{"index":0,"message":message,"finish_reason":finish_reason}]});
+    if let Some(created) = created {
+        out["created"] = created;
+    }
+    if let Some(usage) = usage {
+        out["usage"] = usage;
+    }
+    Ok(out)
+}
+
+fn normalize_reasoning(part: &mut Value) {
+    if part["reasoning"].is_string() {
+        if !part["reasoning_content"].is_string() {
+            part["reasoning_content"] = part["reasoning"].clone();
+        }
+        if let Some(object) = part.as_object_mut() {
+            object.remove("reasoning");
+        }
+    }
+}
+
 #[derive(Default)]
 struct Tool {
     index: usize,
@@ -107,6 +230,7 @@ pub struct Codec {
     started: bool,
     terminal: bool,
     finished: bool,
+    agentrouter: bool,
     reason: String,
     usage: Value,
     output: Vec<Value>,
@@ -130,6 +254,7 @@ impl Codec {
             started: false,
             terminal: false,
             finished: false,
+            agentrouter: false,
             reason: "stop".into(),
             usage: Value::Null,
             output: Vec::new(),
@@ -166,6 +291,9 @@ impl Codec {
             }
             let v: Value = serde_json::from_str(&e.data)
                 .map_err(|_| ApiError::new(502, "Invalid upstream SSE JSON"))?;
+            if !v.is_object() {
+                return Err(ApiError::new(502, "Invalid upstream SSE object"));
+            }
             if v.get("error").is_some_and(|e| !e.is_null())
                 || e.name == "error"
                 || v["type"] == "error"
@@ -235,7 +363,10 @@ impl Codec {
     fn to_chat_chunks(&mut self, v: &Value, event: &str) -> Result<Vec<Value>> {
         match self.from {
             Format::Completions => {
-                if !v["choices"].is_array() {
+                if !v["choices"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().all(Value::is_object))
+                {
                     return Err(ApiError::new(502, "Invalid completion stream chunk"));
                 }
                 if let Some(id) = v["id"].as_str() {
@@ -257,7 +388,10 @@ impl Codec {
                 Ok(vec![v])
             }
             Format::Chat => {
-                if !v["choices"].is_array() {
+                if !v["choices"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().all(Value::is_object))
+                {
                     return Err(ApiError::new(502, "Invalid chat stream chunk"));
                 }
                 if let Some(id) = v["id"].as_str() {
@@ -276,6 +410,13 @@ impl Codec {
                 }
                 let mut v = v.clone();
                 v["model"] = json!(self.model);
+                if self.agentrouter {
+                    if let Some(choices) = v["choices"].as_array_mut() {
+                        for choice in choices {
+                            normalize_reasoning(&mut choice["delta"]);
+                        }
+                    }
+                }
                 Ok(vec![v])
             }
             Format::Embeddings | Format::Images => Err(ApiError::new(
@@ -296,6 +437,9 @@ impl Codec {
                     "content_block_start" => {
                         let b = &v["content_block"];
                         if b["type"] == "tool_use" {
+                            if self.next_tool >= 128 {
+                                return Err(ApiError::new(502, "Too many stream tool calls"));
+                            }
                             let i = self.next_tool;
                             self.next_tool += 1;
                             self.input_tools.insert(index, i);
@@ -356,6 +500,9 @@ impl Codec {
                 let mut delta = chat["choices"][0]["message"].clone();
                 if let Some(calls) = delta["tool_calls"].as_array_mut() {
                     for t in calls {
+                        if self.next_tool >= 128 {
+                            return Err(ApiError::new(502, "Too many stream tool calls"));
+                        }
                         t["index"] = json!(self.next_tool);
                         t["id"] = json!(format!("call_{}", self.next_tool));
                         self.next_tool += 1;
@@ -387,6 +534,9 @@ impl Codec {
                         delta["reasoning_content"] = v["delta"].clone()
                     }
                     "response.output_item.added" if v["item"]["type"] == "function_call" => {
+                        if self.next_tool >= 128 {
+                            return Err(ApiError::new(502, "Too many stream tool calls"));
+                        }
                         let i = self.next_tool;
                         self.next_tool += 1;
                         self.input_tools.insert(index, i);
@@ -502,9 +652,11 @@ impl Codec {
                 }
                 let mut t = self.tools.remove(&i).unwrap_or_default();
                 if let Some(id) = c["id"].as_str() {
+                    self.retain(id.len())?;
                     t.id = id.into();
                 }
                 if let Some(name) = c["function"]["name"].as_str() {
+                    self.retain(name.len())?;
                     t.name.push_str(name);
                 }
                 let args = c["function"]["arguments"].as_str().unwrap_or("");
@@ -608,6 +760,9 @@ impl Codec {
         } else {
             self.retain(s.len())?;
             if self.open_text.is_none_or(|(_, t)| t != thinking) {
+                if self.output.len() >= 4096 {
+                    return Err(ApiError::new(502, "Too many translated output items"));
+                }
                 let i = self.output.len();
                 self.open_text = Some((i, thinking));
                 let item = if thinking {
@@ -712,6 +867,40 @@ impl Codec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejects_unbounded_tool_metadata_and_malformed_streams() {
+        let mut codec = Codec::new(Format::Chat, Format::Responses, "m");
+        let name = "n".repeat(100_000);
+        for i in 0..10 {
+            codec.feed(&sse(&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":name}}]}}]}))).unwrap();
+            while codec.pop().is_some() {}
+            assert_eq!(codec.retained, (i + 1) * name.len());
+        }
+        assert!(codec.feed(&sse(&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":name}}]}}]}))).is_err());
+        for from in [Format::Messages, Format::Responses] {
+            let mut codec = Codec::new(from, Format::Chat, "m");
+            for i in 0..128 {
+                let value = if from == Format::Messages {
+                    json!({"type":"content_block_start","index":i,"content_block":{"type":"tool_use","id":"t","name":"f"}})
+                } else {
+                    json!({"type":"response.output_item.added","output_index":i,"item":{"type":"function_call","call_id":"t","name":"f"}})
+                };
+                codec.feed(&sse(&value)).unwrap();
+                while codec.pop().is_some() {}
+            }
+            assert_eq!(codec.input_tools.len(), 128);
+            let extra = if from == Format::Messages {
+                json!({"type":"content_block_start","index":128,"content_block":{"type":"tool_use"}})
+            } else {
+                json!({"type":"response.output_item.added","output_index":128,"item":{"type":"function_call"}})
+            };
+            assert!(codec.feed(&sse(&extra)).is_err());
+        }
+        for value in [json!([]), json!(1), json!({"choices":[7]})] {
+            let mut codec = Codec::new(Format::Chat, Format::Chat, "m");
+            assert!(codec.feed(&sse(&value)).is_err());
+        }
+    }
     fn drain(c: &mut Codec) -> String {
         let mut s = String::new();
         while let Some(b) = c.pop() {
@@ -867,6 +1056,37 @@ mod tests {
         }
     }
     #[test]
+    fn collect_chat_completion_assembles_forced_stream() {
+        let chunks = vec![
+            json!({"id":"c1","created":7,"choices":[{"index":0,"delta":{"content":"he","reasoning":"thi"},"finish_reason":null}]}),
+            json!({"id":"c1","choices":[{"index":0,"delta":{"content":"llo","tool_calls":[{"index":0,"id":"t1","function":{"name":"f","arguments":"{"}}]},"finish_reason":null}]}),
+            json!({"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}),
+            json!({"id":"c1","choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3}}),
+        ];
+        let out = collect_chat_completion(&chunks, "alias").unwrap();
+        assert_eq!(out["id"], "c1");
+        assert_eq!(out["created"], 7);
+        assert_eq!(out["model"], "alias");
+        assert_eq!(out["choices"][0]["message"]["content"], "hello");
+        assert_eq!(out["choices"][0]["message"]["reasoning_content"], "thi");
+        assert_eq!(out["choices"][0]["message"]["tool_calls"][0]["id"], "t1");
+        assert_eq!(
+            out["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{}"
+        );
+        assert_eq!(out["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(out["usage"]["completion_tokens"], 3);
+        assert!(collect_chat_completion(&chunks[..2], "m").is_err());
+        assert!(collect_chat_completion(&[json!({"error":{"message":"x"}})], "m").is_err());
+        let mut c = Codec::new(Format::Chat, Format::Chat, "m");
+        c.agentrouter = true;
+        c.feed(&sse(&json!({"id":"x","choices":[{"index":0,"delta":{"reasoning":"because","content":"hi"},"finish_reason":"stop"}]}))).unwrap();
+        c.feed(b"data: [DONE]\n\n").unwrap();
+        let out = drain(&mut c);
+        assert!(out.contains("\"reasoning_content\":\"because\""), "{out}");
+        assert!(!out.contains("\"reasoning\":\"because\""), "{out}");
+    }
+    #[test]
     #[ignore = "profiling scenario; run: cargo test --release --lib profiling_ -- --ignored --nocapture"]
     fn profiling_long_responses_aggregation() {
         use std::{hint::black_box, time::Instant};
@@ -925,10 +1145,13 @@ pub mod relay {
             from: Format,
             to: Format,
             model: &str,
+            agentrouter: bool,
         ) -> Result<Self> {
+            let mut codec = Codec::new(from, to, model);
+            codec.agentrouter = agentrouter;
             let mut r = Self {
                 upstream,
-                codec: Codec::new(from, to, model),
+                codec,
                 ping: Box::pin(Delay::from(Duration::from_secs(15))),
                 guard: None,
                 ended: false,

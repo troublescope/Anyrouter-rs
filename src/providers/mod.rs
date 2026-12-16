@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod freepi;
 pub mod gemini;
 
 use crate::{
@@ -9,30 +10,64 @@ use crate::{
 pub fn format(p: &Provider) -> Format {
     match p.kind {
         ProviderType::Anthropic | ProviderType::CustomClaude => Format::Messages,
-        ProviderType::OpenaiResponses => Format::Responses,
+        ProviderType::OpenaiResponses | ProviderType::Xingchi | ProviderType::Jarvis => {
+            Format::Responses
+        }
         ProviderType::Gemini | ProviderType::Antigravity => Format::Gemini,
         _ => Format::Chat,
     }
 }
 
-pub fn target_format(p: &Provider, client: Format) -> Format {
-    if matches!(
-        client,
-        Format::Completions | Format::Embeddings | Format::Images
-    ) && matches!(
-        p.kind,
-        ProviderType::OpenaiCompat | ProviderType::CustomOpenai
-    ) {
-        client
-    } else {
-        format(p)
+pub fn is_responses_model(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.starts_with("gpt-")
+        || m.starts_with("codex")
+        || ((m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4"))
+            && (m.len() == 2 || m.as_bytes().get(2) == Some(&b'-')))
+}
+
+pub fn target_format(p: &Provider, client: Format, model: &str) -> Format {
+    match p.kind {
+        ProviderType::Agentrouter => {
+            if is_responses_model(model) {
+                Format::Responses
+            } else {
+                Format::Chat
+            }
+        }
+        ProviderType::Xingchi | ProviderType::Jarvis => Format::Responses,
+        ProviderType::Freepi => Format::Chat,
+        _ if matches!(
+            client,
+            Format::Completions | Format::Embeddings | Format::Images
+        ) && matches!(
+            p.kind,
+            ProviderType::OpenaiCompat | ProviderType::CustomOpenai
+        ) =>
+        {
+            client
+        }
+        _ => format(p),
     }
+}
+
+pub fn force_stream(p: &Provider) -> bool {
+    p.kind == ProviderType::Jarvis
 }
 
 pub fn endpoint_for(p: &Provider, model: &str, streaming: bool, target: Format) -> String {
     let base = p.base_url.trim_end_matches('/');
+    if p.kind == ProviderType::Freepi && target == Format::Chat {
+        return format!("{base}/v1/chat/completions");
+    }
     match target {
-        Format::Completions | Format::Embeddings | Format::Images => {
+        Format::Completions
+        | Format::Embeddings
+        | Format::Images
+        | Format::Responses
+        | Format::Chat
+            if !matches!(p.kind, ProviderType::Gemini | ProviderType::Antigravity) =>
+        {
             format!("{base}{}", target.path())
         }
         _ => endpoint(p, model, streaming),
@@ -45,10 +80,16 @@ mod tests {
     #[test]
     fn pass_through_targets_only_for_openai_compat() {
         let p: Provider = serde_json::from_value(serde_json::json!({"id":"p","type":"openai_compat","base_url":"https://example.org/v1","models":[{"id":"m"}]})).unwrap();
-        assert_eq!(target_format(&p, Format::Completions), Format::Completions);
-        assert_eq!(target_format(&p, Format::Embeddings), Format::Embeddings);
-        assert_eq!(target_format(&p, Format::Images), Format::Images);
-        assert_eq!(target_format(&p, Format::Chat), Format::Chat);
+        assert_eq!(
+            target_format(&p, Format::Completions, "m"),
+            Format::Completions
+        );
+        assert_eq!(
+            target_format(&p, Format::Embeddings, "m"),
+            Format::Embeddings
+        );
+        assert_eq!(target_format(&p, Format::Images, "m"), Format::Images);
+        assert_eq!(target_format(&p, Format::Chat, "m"), Format::Chat);
         assert_eq!(
             endpoint_for(&p, "m", false, Format::Embeddings),
             "https://example.org/v1/embeddings"
@@ -62,8 +103,67 @@ mod tests {
             "https://example.org/v1/completions"
         );
         let a: Provider = serde_json::from_value(serde_json::json!({"id":"a","type":"anthropic","base_url":"https://example.org/v1","models":[{"id":"m"}]})).unwrap();
-        assert_eq!(target_format(&a, Format::Completions), Format::Messages);
-        assert_eq!(target_format(&a, Format::Embeddings), Format::Messages);
+        assert_eq!(
+            target_format(&a, Format::Completions, "m"),
+            Format::Messages
+        );
+        assert_eq!(target_format(&a, Format::Embeddings, "m"), Format::Messages);
+    }
+    #[test]
+    fn dedicated_provider_types_route_like_ts_adapters() {
+        let make = |kind: &str, base: &str| {
+            serde_json::from_value(
+                serde_json::json!({"id":"p","type":kind,"base_url":base,"models":[{"id":"m"}]}),
+            )
+            .unwrap()
+        };
+        let xing = make("xingchi", "https://api.xingchiapi.com/v1");
+        assert_eq!(
+            target_format(&xing, Format::Chat, "gpt-5"),
+            Format::Responses
+        );
+        assert_eq!(
+            endpoint_for(&xing, "gpt-5", false, Format::Responses),
+            "https://api.xingchiapi.com/v1/responses"
+        );
+        assert!(!force_stream(&xing));
+        let jarvis = make("jarvis", "https://jarvisai.to/v1");
+        assert_eq!(target_format(&jarvis, Format::Chat, "m"), Format::Responses);
+        assert!(force_stream(&jarvis));
+        let agent = make("agentrouter", "https://agentrouter.org/v1");
+        assert_eq!(
+            target_format(&agent, Format::Chat, "gpt-5.6"),
+            Format::Responses
+        );
+        assert_eq!(
+            target_format(&agent, Format::Chat, "codex-mini"),
+            Format::Responses
+        );
+        assert_eq!(
+            target_format(&agent, Format::Chat, "o3-mini"),
+            Format::Responses
+        );
+        assert_eq!(target_format(&agent, Format::Chat, "o1"), Format::Responses);
+        assert_eq!(
+            target_format(&agent, Format::Chat, "claude-sonnet-4"),
+            Format::Chat
+        );
+        assert_eq!(
+            target_format(&agent, Format::Chat, "o2-thing"),
+            Format::Chat
+        );
+        assert_eq!(
+            endpoint_for(&agent, "gpt-5", false, Format::Responses),
+            "https://agentrouter.org/v1/responses"
+        );
+        assert!(is_responses_model("GPT-5"));
+        assert!(!is_responses_model("gemini-2.5-pro"));
+        let freepi = make("freepi", "https://api.freepi.ai");
+        assert_eq!(target_format(&freepi, Format::Chat, "m"), Format::Chat);
+        assert_eq!(
+            endpoint_for(&freepi, "m", false, Format::Chat),
+            "https://api.freepi.ai/v1/chat/completions"
+        );
     }
 }
 
@@ -149,6 +249,7 @@ pub mod transport {
     ) -> crate::error::Result<String> {
         if p.kind != ProviderType::Antigravity {
             return match key {
+                Some(k) if k.secret.is_empty() => crate::provider_keys::token(env, &p.id, k).await,
                 Some(k) => secret(env, &k.secret),
                 None => Ok(String::new()),
             };
@@ -219,6 +320,19 @@ pub mod transport {
                 if !token.is_empty() {
                     set("x-goog-api-key", token)?;
                 }
+            }
+            ProviderType::Agentrouter => {
+                if !token.is_empty() {
+                    set("authorization", &format!("Bearer {token}"))?;
+                }
+                set("user-agent", "codex_cli_rs/0.149.1")?;
+                set("originator", "codex_cli_rs")?;
+            }
+            ProviderType::Xingchi => {
+                if !token.is_empty() {
+                    set("authorization", &format!("Bearer {token}"))?;
+                }
+                set("user-agent", "opencode/2.4.0")?;
             }
             _ => {
                 if !token.is_empty() {

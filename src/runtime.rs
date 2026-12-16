@@ -3,6 +3,7 @@ use crate::{
     config::{self, Config, GatewayKey, Provider, ProviderType},
     error::{ApiError, Result as ApiResult},
     limiter::{self, BodyPermit},
+    provider_keys,
     providers::{self, transport},
     router::{Commit, State},
     stream::relay::Relay,
@@ -136,6 +137,7 @@ async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
             return Err(ApiError::new(401, "Invalid admin key"));
         }
         let c = config::store::load(env).await.map_err(internal)?;
+        STATE.with(|s| s.borrow_mut().prune(&c));
         return admin_api(req, env, c).await;
     }
     if !path.starts_with("/v1/") {
@@ -145,6 +147,7 @@ async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
         return Err(ApiError::new(508, "Router loop detected"));
     }
     let c = config::store::load(env).await.map_err(internal)?;
+    STATE.with(|s| s.borrow_mut().prune(&c));
     let key = authenticate(&req, env, &c).await?;
     limiter::rate(&format!("gateway:{}", key.id), key.rate_limit, now())?;
     if method == Method::Get && path == "/v1/models" {
@@ -258,12 +261,23 @@ async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
         {
             continue;
         }
+        let effective = match provider_keys::effective(env, p).await {
+            Ok(p) => p,
+            Err(e) => {
+                last = e;
+                continue;
+            }
+        };
+        let p = &effective;
         let tries = if p.kind == ProviderType::Antigravity || p.keys.is_empty() {
             1
         } else {
             p.keys.len().min(3)
         };
-        for _ in 0..tries {
+        let mut switched = false;
+        let mut tries_left = tries;
+        while tries_left > 0 {
+            tries_left -= 1;
             if attempts >= 8 {
                 break;
             }
@@ -279,7 +293,15 @@ async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
                     break;
                 }
             };
-            let target = providers::target_format(p, from);
+            let mut target = providers::target_format(p, from, &m.id);
+            if !matches!(
+                from,
+                Format::Completions | Format::Embeddings | Format::Images
+            ) {
+                if let Some(f) = STATE.with(|s| s.borrow().learned_endpoint(&p.id, &m.id)) {
+                    target = f;
+                }
+            }
             let prepared = prepare_body(
                 &body,
                 &envelope,
@@ -306,6 +328,18 @@ async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
                     }
                 }
             }
+            if p.kind == ProviderType::Freepi {
+                let session = STATE.with(|s| s.borrow_mut().freepi_session(&p.id, now()));
+                headers.set("x-session-id", &session).map_err(internal)?;
+                headers
+                    .set("x-client-version", "0.6.34")
+                    .map_err(internal)?;
+                if let Ok(v) = serde_json::from_str::<Value>(&prepared) {
+                    headers
+                        .set("x-turn-id", &providers::freepi::turn_id(&v["messages"]))
+                        .map_err(internal)?;
+                }
+            }
             let url = providers::endpoint_for(p, &m.id, streaming, target);
             if Url::parse(&url).map_err(internal)?.origin() == req.url().map_err(internal)?.origin()
             {
@@ -325,6 +359,8 @@ async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
                             .and_then(|s| s.parse::<u64>().ok())
                             .unwrap_or(30)
                             .saturating_mul(1000);
+                        let has_retry_after =
+                            r.headers().get("retry-after").ok().flatten().is_some();
                         STATE.with(|s| {
                             s.borrow_mut().failure(
                                 &p.id,
@@ -334,7 +370,66 @@ async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
                                 retry,
                             )
                         });
-                        cancel_response(r);
+                        let switchable = matches!(target, Format::Chat | Format::Responses)
+                            && matches!(
+                                p.kind,
+                                ProviderType::OpenaiCompat
+                                    | ProviderType::CustomOpenai
+                                    | ProviderType::Xingchi
+                                    | ProviderType::Agentrouter
+                            )
+                            && !matches!(
+                                from,
+                                Format::Completions | Format::Embeddings | Format::Images
+                            );
+                        let freepi_recoverable = p.kind == ProviderType::Freepi
+                            && (status == 409 || status == 429)
+                            && !has_retry_after;
+                        let mut err_text: Option<String> = None;
+                        if !switched
+                            && ((switchable && (status == 400 || status == 404))
+                                || freepi_recoverable)
+                        {
+                            err_text = Some(response_text(&mut r, 65_536).await);
+                        } else {
+                            cancel_response(r);
+                        }
+                        if let Some(text) = &err_text {
+                            if freepi_recoverable && text.contains("concurrent_session") {
+                                STATE.with(|s| s.borrow_mut().freepi_reset(&p.id));
+                                if let Ok(reset_headers) = transport::headers(env, p, &token) {
+                                    let reset_url = format!(
+                                        "{}/session/reset",
+                                        p.base_url.trim_end_matches('/')
+                                    );
+                                    let _ = transport::send(
+                                        &reset_url,
+                                        Method::Post,
+                                        reset_headers,
+                                        None,
+                                        10_000,
+                                    )
+                                    .await;
+                                }
+                                last = ApiError::new(status, "Upstream temporarily unavailable");
+                                if status == 409 {
+                                    switched = true;
+                                    tries_left += 1;
+                                    continue;
+                                }
+                            } else if switchable && (status == 400 || status == 404) {
+                                if let Some(new_target) = alternate_hint(target, text) {
+                                    STATE.with(|s| {
+                                        s.borrow_mut().learn_endpoint(&p.id, &m.id, new_target)
+                                    });
+                                    switched = true;
+                                    tries_left += 1;
+                                    last =
+                                        ApiError::new(status, "Upstream temporarily unavailable");
+                                    continue;
+                                }
+                            }
+                        }
                         if status == 429 || status >= 500 {
                             last = ApiError::new(status, "Upstream temporarily unavailable");
                             continue;
@@ -348,7 +443,13 @@ async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
                         let upstream = r
                             .stream()
                             .map_err(|_| ApiError::new(502, "Missing upstream stream"))?;
-                        let prepare = Relay::prepare(upstream, target, from, &requested);
+                        let prepare = Relay::prepare(
+                            upstream,
+                            target,
+                            from,
+                            &requested,
+                            p.kind == ProviderType::Agentrouter,
+                        );
                         let deadline = Delay::from(Duration::from_secs(30));
                         pin_mut!(prepare, deadline);
                         match select(prepare, deadline).await {
@@ -374,6 +475,96 @@ async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
                                 Err(ApiError::new(504, "Timeout before first upstream event"))
                             }
                         }
+                    } else if providers::force_stream(p) {
+                        let collected: ApiResult<Value> = async {
+                            let upstream = r
+                                .stream()
+                                .map_err(|_| ApiError::new(502, "Missing upstream stream"))?;
+                            let prepare = Relay::prepare(
+                                upstream,
+                                target,
+                                Format::Chat,
+                                &requested,
+                                p.kind == ProviderType::Agentrouter,
+                            );
+                            let deadline = Delay::from(Duration::from_secs(30));
+                            pin_mut!(prepare, deadline);
+                            let mut relay = match select(prepare, deadline).await {
+                                Either::Left((Ok(relay), _)) => relay,
+                                Either::Left((Err(e), _)) => return Err(e),
+                                Either::Right(_) => {
+                                    return Err(ApiError::new(
+                                        504,
+                                        "Timeout before first upstream event",
+                                    ));
+                                }
+                            };
+                            let mut bytes = Vec::new();
+                            while let Some(item) = relay.next().await {
+                                let chunk = item.map_err(|_| {
+                                    ApiError::new(502, "Upstream stream network error")
+                                })?;
+                                if bytes.len() + chunk.len() > 4 * limiter::MAX_BODY {
+                                    return Err(ApiError::new(
+                                        502,
+                                        "Upstream response exceeds limit; use streaming",
+                                    ));
+                                }
+                                bytes.extend_from_slice(&chunk);
+                            }
+                            let mut parser = crate::stream::Parser::default();
+                            let mut events = Vec::new();
+                            for chunk in bytes.chunks(crate::stream::MAX_FRAME) {
+                                events.extend(parser.feed(chunk)?);
+                            }
+                            if !parser.at_boundary() {
+                                return Err(ApiError::new(
+                                    502,
+                                    "stream_incomplete: truncated frame",
+                                ));
+                            }
+                            let mut chunks = Vec::new();
+                            for event in events {
+                                if event.data.is_empty() || event.data == "[DONE]" {
+                                    continue;
+                                }
+                                chunks.push(serde_json::from_str::<Value>(&event.data).map_err(
+                                    |_| ApiError::new(502, "Invalid upstream SSE JSON"),
+                                )?);
+                            }
+                            let chat = crate::stream::collect_chat_completion(&chunks, &requested)?;
+                            let mut output = translate::response(&chat, Format::Chat, from)?;
+                            if search.as_deref() == Some("auto") {
+                                output = run_search(
+                                    env,
+                                    p,
+                                    &token,
+                                    &m.id,
+                                    from,
+                                    output,
+                                    &body,
+                                    session.as_deref(),
+                                )
+                                .await?;
+                            }
+                            output["model"] = json!(requested);
+                            Ok(output)
+                        }
+                        .await;
+                        match collected {
+                            Err(e) => Err(e),
+                            Ok(output) => {
+                                STATE.with(|s| {
+                                    s.borrow_mut().success(&p.id, session.as_deref(), now())
+                                });
+                                let mut response = json_response(&output)?;
+                                response
+                                    .headers_mut()
+                                    .set("x-anyrouter-provider", &p.id)
+                                    .map_err(internal)?;
+                                return Ok(response);
+                            }
+                        }
                     } else {
                         match response_json(&mut r, 4 * limiter::MAX_BODY).await {
                             Err(e) => Err(e),
@@ -382,6 +573,9 @@ async fn dispatch(mut req: Request, env: &Env) -> ApiResult<Response> {
                                     Err(ApiError::new(502, "Upstream returned an error payload"))
                                 } else {
                                     let mut output = translate::response(&v, target, from)?;
+                                    if p.kind == ProviderType::Agentrouter {
+                                        translate::normalize_message_reasoning(&mut output);
+                                    }
                                     if search.as_deref() == Some("auto") {
                                         output = run_search(
                                             env,
@@ -481,6 +675,31 @@ pub async fn response_json(r: &mut Response, max: usize) -> ApiResult<Value> {
         body.extend_from_slice(&bytes);
     }
     serde_json::from_slice(&body).map_err(|_| ApiError::new(502, "Invalid upstream JSON"))
+}
+pub async fn response_text(r: &mut Response, max: usize) -> String {
+    let Ok(mut stream) = r.stream() else {
+        return String::new();
+    };
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let Ok(bytes) = chunk else { break };
+        if body.len() + bytes.len() > max {
+            break;
+        }
+        body.extend_from_slice(&bytes);
+    }
+    String::from_utf8_lossy(&body).into_owned()
+}
+fn alternate_hint(current: Format, body: &str) -> Option<Format> {
+    let lower = body.to_ascii_lowercase();
+    match current {
+        Format::Chat => (lower.contains("/responses") || lower.contains("responses api"))
+            .then_some(Format::Responses),
+        Format::Responses => (lower.contains("/chat/completions")
+            || lower.contains("chat completions"))
+        .then_some(Format::Chat),
+        _ => None,
+    }
 }
 fn cancel_response(r: Response) {
     if let ResponseBody::Stream(stream) = r.body() {
@@ -588,6 +807,7 @@ fn prepare_body(
     session: Option<&str>,
 ) -> ApiResult<String> {
     if from == to
+        && !matches!(p.kind, ProviderType::Jarvis | ProviderType::Xingchi)
         && !e
             .fields
             .get("search")
@@ -619,6 +839,14 @@ fn prepare_body(
         chat["stream_options"] = json!({"include_usage":true});
     }
     let mut request = translate::chat_to_request(&chat, to)?;
+    match p.kind {
+        ProviderType::Xingchi => request["store"] = json!(false),
+        ProviderType::Jarvis => {
+            request["stream"] = json!(true);
+            request["store"] = json!(false);
+        }
+        _ => {}
+    }
     if p.kind == ProviderType::Antigravity {
         request = providers::gemini::antigravity(
             request,
@@ -765,7 +993,22 @@ async fn admin_api(mut req: Request, env: &Env, c: Rc<Config>) -> ApiResult<Resp
         .collect();
     let method = req.method().to_string();
     if req.method() == Method::Get {
-        let value = admin::read(&c, &parts)?;
+        let value = if let ["providers", id, "keys", rest @ ..] = parts.as_slice() {
+            let p = c
+                .providers
+                .iter()
+                .find(|p| p.id == *id)
+                .ok_or_else(|| ApiError::new(404, "Provider not found"))?;
+            if rest.len() > 1 {
+                return Err(ApiError::new(404, "Admin route not found"));
+            }
+            match provider_keys::get(env, p, rest.first().copied()).await? {
+                Some(value) => value,
+                None => admin::read(&c, &parts)?,
+            }
+        } else {
+            admin::read(&c, &parts)?
+        };
         let mut r = json_response(&value)?;
         r.headers_mut()
             .set("x-config-version", &c.config_version.to_string())
@@ -779,6 +1022,7 @@ async fn admin_api(mut req: Request, env: &Env, c: Rc<Config>) -> ApiResult<Resp
         ));
     }
     let _lock = AdminLock;
+    let c = config::store::load(env).await.map_err(internal)?;
     if let Some(v) = h(&req, "x-config-version") {
         if v.parse::<u64>().ok() != Some(c.config_version) {
             return Err(ApiError::new(409, "Config version mismatch"));
@@ -795,6 +1039,21 @@ async fn admin_api(mut req: Request, env: &Env, c: Rc<Config>) -> ApiResult<Resp
     } else {
         serde_json::from_str(&body).map_err(|_| ApiError::new(400, "Invalid JSON"))?
     };
+    if let ["providers", id, "keys", rest @ ..] = parts.as_slice() {
+        let p = c
+            .providers
+            .iter()
+            .find(|p| p.id == *id)
+            .ok_or_else(|| ApiError::new(404, "Provider not found"))?;
+        if rest.len() > 1 {
+            return Err(ApiError::new(404, "Admin route not found"));
+        }
+        if let Some(value) =
+            provider_keys::mutate(env, p, &method, rest.first().copied(), &value).await?
+        {
+            return json_response(&value);
+        }
+    }
     if let ["providers", id, action] = parts.as_slice() {
         if *action == "test" || *action == "sync-models" {
             if method != "POST" {
@@ -805,6 +1064,8 @@ async fn admin_api(mut req: Request, env: &Env, c: Rc<Config>) -> ApiResult<Resp
                 .iter()
                 .find(|p| p.id == *id)
                 .ok_or_else(|| ApiError::new(404, "Provider not found"))?;
+            let effective = provider_keys::effective(env, p).await?;
+            let p = &effective;
             let selected = STATE.with(|s| s.borrow_mut().key(p, now()));
             if !p.keys.is_empty() && selected.is_none() {
                 return Err(ApiError::new(503, "No enabled provider key"));
@@ -813,14 +1074,22 @@ async fn admin_api(mut req: Request, env: &Env, c: Rc<Config>) -> ApiResult<Resp
             let base = p.base_url.trim_end_matches('/');
             let url = if p.kind == ProviderType::Antigravity {
                 format!("{base}/v1internal:fetchAvailableModels")
+            } else if p.kind == ProviderType::Freepi {
+                format!("{base}/client-version")
             } else {
                 format!("{base}/models")
             };
             let post = p.kind == ProviderType::Antigravity;
+            let sync_headers = transport::headers(env, p, &token)?;
+            if p.kind == ProviderType::Freepi {
+                sync_headers
+                    .set("x-freepi-cost-exp", "1")
+                    .map_err(internal)?;
+            }
             let mut r = transport::send(
                 &url,
                 if post { Method::Post } else { Method::Get },
-                transport::headers(env, p, &token)?,
+                sync_headers,
                 if post {
                     Some(json!({"project":p.oauth.as_ref().unwrap().project}).to_string())
                 } else {

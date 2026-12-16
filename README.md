@@ -157,7 +157,7 @@ JSON generation responses.
 
 ## Configuration and routing
 
-`CONFIG` KV holds one JSON document under key `config`; see
+`CONFIG` KV holds the configuration JSON document under key `config`; see
 [`examples/config.json`](examples/config.json). Unknown configuration fields are
 rejected. Provider base URLs include the API prefix (for example `/v1`).
 
@@ -174,6 +174,35 @@ Provider types:
   `refresh_token_secret`, `project`). These secret fields name Worker bindings.
   Refreshed access tokens are cached per isolate; rotated refresh tokens are not
   persisted automatically.
+- `xingchi`: Responses upstream (`https://api.xingchiapi.com/v1`) with
+  `store:false` forced and an `opencode/` User-Agent for its client whitelist.
+  Requests go through translation (256 KiB bound), so `previous_response_id`
+  is rejected instead of forwarded.
+- `jarvis`: Responses upstream (`https://jarvisai.to/v1`) that rejects
+  non-streaming requests; the gateway always streams upstream and collects
+  the stream back into JSON for non-streaming clients.
+- `agentrouter`: `https://agentrouter.org/v1` with Codex-shaped
+  `User-Agent`/`originator` headers. GPT/Codex/o-series models use the
+  Responses endpoint, others Chat Completions.
+- `freepi`: Chat Completions upstream (`https://api.freepi.ai`, `/v1` is added
+  for completions) with CLI-shaped `x-session-id` (stable per provider for
+  24 h), `x-turn-id`, and `x-client-version` headers. A `concurrent_session`
+  rejection resets the session via `POST /session/reset`. The ad-token and
+  cost-experiment refresh flows of the TS adapter are not implemented;
+  completions proceed without them.
+
+OpenAI-compatible presets are just `openai_compat` instances with these base
+URLs: `openai` `https://api.openai.com/v1`, `openrouter`
+`https://openrouter.ai/api/v1`, `opencode` `https://opencode.ai/zen/v1`,
+`fortytwo` `https://api.fortytwo.network/v1`, `megaseek`
+`https://api.megaseek.dev/v1`, `nvidia` `https://integrate.api.nvidia.com/v1`,
+`numes` `https://api.numes.ai/api/v1`, `pirouter` `https://api.pirouter.ai/v1`.
+
+For `openai_compat`, `custom_openai`, `xingchi`, and `agentrouter` providers, a
+400/404 whose body hints at the alternate endpoint (Chat Completions vs
+Responses) is learned per isolate for that provider+model and the request is
+replayed once against the other endpoint. The preference is memory-only
+(per-isolate, like the rest of routing state) and is not persisted to KV.
 
 Multiple provider `keys` rotate round-robin. A 429 cools the selected key;
 three 5xx/network failures open a provider breaker for 30 seconds. Session IDs
@@ -216,7 +245,8 @@ empty list allows all configured models. Each gateway key has `enabled`,
 
 Custom headers use `custom_headers`, for example
 `{"x-vendor-token":"secret:VENDOR_TOKEN"}`. Standard authentication and hop-by-hop
-headers are reserved. Credentials belong in Worker secrets.
+headers are reserved. Credentials belong in Worker secrets or the encrypted
+provider-key store below.
 
 ## Admin API
 
@@ -250,6 +280,67 @@ Config is cached for 45 seconds per isolate; KV propagation is eventually
 consistent. Admin writes are serialized only inside one isolate. Use one admin
 writer and space mutations at least a second apart (KV's same-key write limit).
 The version header is not a global compare-and-swap or transaction.
+
+### Encrypted provider keys
+
+Set the optional Worker secret `ENCRYPTION_KEY` before adding keys through the
+admin API. Its value must be standard base64 for **32 cryptographically random
+bytes** (for example, generate it with `openssl rand -base64 32` and supply it
+through interactive `npx wrangler secret put ENCRYPTION_KEY`). Keep a protected
+backup outside this repository. Existing binding-only configurations do not
+require this secret.
+
+- `POST /admin/providers/:id/keys` with `{"label":"primary","value":"PROVIDER_KEY"}`
+  adds an enabled key; the response contains only `label` and `masked`
+  (`********` followed by the last four characters).
+- `GET /admin/providers/:id/keys` lists stored-key metadata and legacy bindings;
+  `GET /admin/providers/:id/keys/:label` returns metadata, never a stored value.
+- `PATCH /admin/providers/:id/keys/:label` with `{"enabled":false}` or
+  `{"enabled":true}` disables/enables a key.
+- `DELETE /admin/providers/:id/keys/:label` removes it. Duplicate labels return
+  `409`; rotate provider credentials by adding a new label, testing it, and
+  deleting the old label. Legacy `{ "id", "secret" }` binding CRUD remains
+  supported on these routes.
+
+Labels use the existing identifier rules (1–128 ASCII letters/digits/`_.-`).
+Values must be 5–4096 non-whitespace printable ASCII characters, suitable for
+an upstream authorization header. The existing 32-key/provider limit applies.
+OAuth/Antigravity credentials continue to use Worker secret bindings.
+
+AES-256-GCM runs in WebCrypto with a fresh random 96-bit nonce and a 128-bit
+authentication tag per key; provider ID and label are authenticated additional
+data. KV stores ciphertext and metadata in `provider-keys:<provider-id>`, separate
+from `config`. Config/export/import contain neither ciphertext nor plaintext;
+import does not overwrite the encrypted key store. Config backups alone cannot
+restore provider credentials. Keep original provider credentials in a protected
+secret manager. Deleting/recreating a provider with the same ID reuses its
+separately stored keys; delete those keys first when retiring a provider.
+
+Enabled encrypted keys take priority as a pool, using the existing round-robin
+and cooldown logic. When none are enabled, resolution falls back to configured
+legacy bindings. A stored label shadows the same legacy ID even while disabled;
+delete it to restore that binding. Encryption/decryption or KV failures return
+a generic error rather than silently switching credentials. Isolate memory
+caches decrypted keys **and missing/disabled entries for 45 seconds**. Warm
+requests do not read KV; cache refresh performs reads/decryption, never writes.
+Admin mutations invalidate this isolate's cache. Other isolates and KV edge
+caches remain eventually consistent, so revocation is not instantaneous. Use
+provider-side revocation when immediate invalidation is required. Serialize
+admin writes and space writes to the same provider at least a second apart.
+
+**Rotating `ENCRYPTION_KEY`:** there is one encryption key, no automatic rewrap
+or old-key fallback. Do not replace it while old ciphertext is still in use:
+old entries become undecryptable (and cached plaintext may work temporarily).
+For a controlled rotation, retain all original provider values securely, prepare
+working legacy bindings or a maintenance window, delete encrypted entries while
+the old key is active, and wait for propagation/cache expiry. Set a new random
+`ENCRYPTION_KEY`, then POST each original value again and test each provider.
+Allow for propagation before removing temporary bindings or the old-key backup.
+If originals are unavailable, reissue credentials at the provider first. Losing
+the encryption key makes ciphertext unrecoverable; compromising it together
+with KV access exposes all stored values. Plaintext exists in isolate memory
+and is sent only to the configured upstream; use trusted provider URLs and keep
+`ADMIN_KEY`, KV access, and Worker deployment access restricted.
 
 ## Web tools and Token Saver
 
@@ -340,20 +431,22 @@ npm run deploy -- --dry-run
 
 The workerd suite loads compiled WASM with KV and a mock upstream. It checks auth,
 CORS, native fields, HTTP/SSE fallback, translation, legacy completions,
-embeddings/images pass-through and gating, combo round-robin, malformed upstream
-handling, admin mutations, large bodies, rate/body limiters on the new routes,
-and heartbeat behavior. It requires no live secrets.
+embeddings/images pass-through and gating, combo round-robin, dedicated
+xingchi/jarvis/agentrouter/freepi adapters, malformed upstream handling,
+admin mutations, large bodies, rate/body limiters on the new routes, and
+heartbeat behavior. It requires no live secrets.
 
 ## Compatibility scope
 
 This is a backend port of the core gateway flow, not full feature parity with the
 TypeScript reference at `7ae81451ccf7a4c4f33e692a4b854c551540b607`.
-There is no dashboard, D1 usage/billing ledger, MCP, proxy transport,
-provider-specific endpoint recovery, or weighted/fastest/cheapest routing
-(combo strategies are `ordered` and `round_robin` only). Embeddings and images
-are `openai_compat` pass-through only, with no translation or streaming.
-Providers requiring specialized session headers or forced upstream
-streaming need dedicated handling. Cross-protocol translation supports common
+There is no dashboard, D1 usage/billing ledger, MCP, proxy transport, or
+weighted/fastest/cheapest routing (combo strategies are `ordered` and
+`round_robin` only). Embeddings and images are `openai_compat` pass-through
+only, with no translation or streaming. The dedicated `xingchi`, `jarvis`,
+`agentrouter`, and `freepi` adapters cover their session headers, forced
+streaming, and endpoint recovery in memory only (no persistent endpoint
+preference, no FreePi ad/cost flow). Cross-protocol translation supports common
 text, images, reasoning, and function tools; provider-specific fields are preserved
 only on matching native paths. Stateful Responses input requires
 `openai_responses`; translation rejects `previous_response_id`.

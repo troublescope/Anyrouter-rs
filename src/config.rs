@@ -2,6 +2,8 @@ use crate::error::{ApiError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub const MAX_CONFIG: usize = 1_048_576;
+
 pub fn yes() -> bool {
     true
 }
@@ -40,6 +42,10 @@ pub enum ProviderType {
     Antigravity,
     CustomOpenai,
     CustomClaude,
+    Xingchi,
+    Jarvis,
+    Agentrouter,
+    Freepi,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,6 +187,21 @@ mod tests {
         config.validate().unwrap();
         config.providers[0].base_url = "https://example.com:bad/v1".into();
         assert!(config.validate().is_err());
+        config.providers[0].base_url = "https://example.com/v1".into();
+        for header in [
+            "upgrade",
+            "proxy-authorization",
+            "keep-alive",
+            "te",
+            "trailer",
+            "x-anyrouter-hop",
+        ] {
+            config.providers[0].custom_headers.clear();
+            config.providers[0]
+                .custom_headers
+                .insert(header.into(), "bad".into());
+            assert!(config.validate().is_err(), "{header}");
+        }
     }
 }
 
@@ -231,6 +252,13 @@ impl Config {
                         "content-length",
                         "connection",
                         "transfer-encoding",
+                        "keep-alive",
+                        "proxy-authenticate",
+                        "proxy-authorization",
+                        "te",
+                        "trailer",
+                        "upgrade",
+                        "x-anyrouter-hop",
                         "cookie",
                         "authorization",
                         "x-api-key",
@@ -387,23 +415,46 @@ pub mod store {
         }) {
             return Ok(c);
         }
-        let c = env
-            .kv("CONFIG")?
-            .get("config")
-            .json::<Config>()
-            .await?
-            .unwrap_or_default();
+        let stream = env.kv("CONFIG")?.get("config").stream().await?;
+        let c: Config = if let Some(stream) = stream {
+            let mut response = worker::Response::from_body(worker::ResponseBody::Stream(stream))?;
+            let value = crate::runtime::response_json(&mut response, MAX_CONFIG)
+                .await
+                .map_err(|_| worker::Error::RustError("Invalid stored configuration".into()))?;
+            serde_json::from_value(value)
+                .map_err(|_| worker::Error::RustError("Invalid stored configuration".into()))?
+        } else {
+            Config::default()
+        };
         c.validate()
             .map_err(|_| worker::Error::RustError("Invalid stored configuration".into()))?;
         let c = Rc::new(c);
-        CACHE.with(|cache| *cache.borrow_mut() = Some((now, Rc::clone(&c))));
+        let c = CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some((_, newer)) = cache.as_ref()
+                && newer.config_version > c.config_version
+            {
+                return Rc::clone(newer);
+            }
+            *cache = Some((now, Rc::clone(&c)));
+            c
+        });
         Ok(c)
     }
     pub async fn save(env: &worker::Env, mut c: Config, previous: u64) -> worker::Result<()> {
         c.config_version = previous
             .saturating_add(1)
             .max(worker::Date::now().as_millis());
-        env.kv("CONFIG")?.put("config", &c)?.execute().await?;
+        let serialized = serde_json::to_string(&c)?;
+        if serialized.len() > MAX_CONFIG {
+            return Err(worker::Error::RustError(
+                "Configuration exceeds limit".into(),
+            ));
+        }
+        env.kv("CONFIG")?
+            .put("config", serialized)?
+            .execute()
+            .await?;
         CACHE.with(|cache| {
             *cache.borrow_mut() = Some((worker::Date::now().as_millis() as f64, Rc::new(c)))
         });
