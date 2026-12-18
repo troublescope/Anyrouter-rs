@@ -148,7 +148,7 @@ test('former public admin page requires admin authentication', async () => {
     const response = await mf.dispatchFetch('https://gateway.example/admin/ui');
     assert.equal(response.status,401);
     assert.equal(response.headers.get('content-type'),'application/json');
-    assert.equal((await response.json()).error.message,'Invalid admin key');
+    assert.equal((await response.json()).error.message,'API key required');
   } finally { await mf.dispose(); }
 });
 
