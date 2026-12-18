@@ -80,12 +80,19 @@ mod tests {
             expires_at: Some("2030-01-01T00:00:00Z".into()),
         };
         let encoded = serde_json::to_string(&request).unwrap();
-        assert_eq!(serde_json::from_str::<CreateGatewayKey>(&encoded).unwrap(), request);
+        assert_eq!(
+            serde_json::from_str::<CreateGatewayKey>(&encoded).unwrap(),
+            request
+        );
     }
 
     #[test]
     fn omitted_patch_fields_stay_omitted() {
-        let patch = PatchGatewayKey { enabled: Some(false), policy: None, expires_at: None };
+        let patch = PatchGatewayKey {
+            enabled: Some(false),
+            policy: None,
+            expires_at: None,
+        };
         let value = serde_json::to_value(patch).unwrap();
         assert_eq!(value, serde_json::json!({"enabled": false}));
     }

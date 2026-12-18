@@ -27,7 +27,10 @@ pub struct GatewayError {
 impl GatewayError {
     #[must_use]
     pub fn new(status: u16, message: impl Into<String>) -> Self {
-        Self { status, message: message.into() }
+        Self {
+            status,
+            message: message.into(),
+        }
     }
 }
 
@@ -94,8 +97,20 @@ pub trait Crypto {
     fn random_bytes(&self, output: &mut [u8]) -> GatewayResult<()>;
     fn sha256(&self, input: &[u8]) -> GatewayResult<[u8; 32]>;
     fn hmac_sha256(&self, key: &[u8], input: &[u8]) -> GatewayResult<[u8; 32]>;
-    fn aes_gcm_encrypt(&self, key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> GatewayResult<Vec<u8>>;
-    fn aes_gcm_decrypt(&self, key: &[u8], nonce: &[u8], aad: &[u8], ciphertext: &[u8]) -> GatewayResult<Vec<u8>>;
+    fn aes_gcm_encrypt(
+        &self,
+        key: &[u8],
+        nonce: &[u8],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> GatewayResult<Vec<u8>>;
+    fn aes_gcm_decrypt(
+        &self,
+        key: &[u8],
+        nonce: &[u8],
+        aad: &[u8],
+        ciphertext: &[u8],
+    ) -> GatewayResult<Vec<u8>>;
 }
 
 pub trait Secrets {
