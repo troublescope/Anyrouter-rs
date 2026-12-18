@@ -1,0 +1,15 @@
+[package]
+name = "core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Runtime-neutral core interfaces for Anyrouter"
+
+[lib]
+name = "gateway_core"
+
+[dependencies]
+api-types = { path = "../api-types" }
+async-trait = "0.1"
+bytes = "1"
+futures = "0.3"
