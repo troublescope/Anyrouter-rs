@@ -139,40 +139,16 @@ test('encryption secret validation preserves binding-only configurations', async
   }
 });
 
-test('admin UI is public, hardened and storage-free', async () => {
-  // Deliberately no KV and no D1 binding: any storage read or write would fail the
-  // request, so a 200 here is proof that the page performs zero D1 and zero KV calls.
+test('former public admin page requires admin authentication', async () => {
   const mf = new Miniflare(convertV4MiniflareOptions({workers:[{
     name:'gateway',modulesRoot:resolve('build'),modules:[{type:'ESModule',path:resolve('build/index.js')},{type:'CompiledWasm',path:resolve('build/index_bg.wasm')}],
     compatibilityDate:'2026-12-16',bindings:{ADMIN_KEY:'admin-test',GATEWAY_KEY:'gateway-test'}
   }]}));
   try {
-    const page = await mf.dispatchFetch('https://gateway.example/admin/ui');
-    assert.equal(page.status,200);
-    assert.equal(page.headers.get('content-type'),'text/html; charset=utf-8');
-    const csp = page.headers.get('content-security-policy');
-    for (const directive of ["default-src 'none'","script-src 'self' 'unsafe-inline'","style-src 'self' 'unsafe-inline'","connect-src 'self'","frame-ancestors 'none'","base-uri 'none'","form-action 'none'"]) assert.ok(csp.includes(directive),directive);
-    assert.equal(page.headers.get('x-frame-options'),'DENY');
-    assert.equal(page.headers.get('x-content-type-options'),'nosniff');
-    assert.equal(page.headers.get('referrer-policy'),'no-referrer');
-    assert.equal(page.headers.get('cache-control'),'public, max-age=3600');
-    assert.equal(page.headers.get('access-control-allow-origin'),null);
-    const html = await page.text();
-    assert.ok(html.startsWith('<!doctype html>'));
-    assert.ok(html.length < 20 * 1024);
-    assert.ok(!html.includes('http://') && !html.includes('https://'));
-    for (const method of ['POST','PUT','PATCH','DELETE']) {
-      const denied = await mf.dispatchFetch('https://gateway.example/admin/ui',{method,headers:{'content-type':'application/json'},body:method==='DELETE'?undefined:'{}'});
-      assert.equal(denied.status,405,method);
-      await denied.text();
-    }
-    // Every endpoint the page calls still requires ADMIN_KEY; a gateway key is not enough.
-    const value='stored-provider-1234';
-    for (const [method,path] of [['GET','/admin/providers'],['GET','/admin/providers/good/keys'],['POST','/admin/providers/good/keys'],['PATCH','/admin/providers/good/keys/primary'],['DELETE','/admin/providers/good/keys/primary']]) {
-      const denied = await mf.dispatchFetch(`https://gateway.example${path}`,{method,headers:{authorization:'Bearer gateway-test','content-type':'application/json'},body:['POST','PATCH'].includes(method)?JSON.stringify({label:'primary',value,enabled:true}):undefined});
-      assert.equal(denied.status,401,`${method} ${path}`);
-      assert.ok(!(await denied.text()).includes(value));
-    }
+    const response = await mf.dispatchFetch('https://gateway.example/admin/ui');
+    assert.equal(response.status,401);
+    assert.equal(response.headers.get('content-type'),'application/json');
+    assert.equal((await response.json()).error.message,'Invalid admin key');
   } finally { await mf.dispose(); }
 });
 
@@ -194,15 +170,6 @@ test('WASM gateway in workerd', async t => {
     const health=await mf.dispatchFetch('https://gateway.example/health');assert.equal(health.status,200);
     const preflight=await mf.dispatchFetch('https://gateway.example/v1/messages',{method:'OPTIONS',headers:{'access-control-request-headers':'authorization,x-api-key'}});assert.equal(preflight.status,204);assert.equal(preflight.headers.get('access-control-allow-origin'),'*');
     const denied=await mf.dispatchFetch('https://gateway.example/v1/messages',{method:'POST',body:'{}'});assert.equal(denied.status,401);assert.equal((await denied.json()).type,'error');
-  });
-  await t.test('admin UI is served from memory and leaves storage untouched',async()=>{
-    const before=await kv.get('config');
-    const count=async()=>(await d1.prepare('SELECT COUNT(*) AS n FROM provider_keys').first()).n;
-    const keys=await count();
-    const page=await mf.dispatchFetch('https://gateway.example/admin/ui');
-    assert.equal(page.status,200);await page.text();
-    assert.equal(await kv.get('config'),before);
-    assert.equal(await count(),keys);
   });
   await t.test('x-api-key and pass-through extension',async()=>{
     const r=await mf.dispatchFetch('https://gateway.example/v1/chat/completions',{method:'POST',headers:{'x-api-key':'gateway-test','content-type':'application/json'},body:JSON.stringify({...chat('fast'),vendor:{x:1}})});

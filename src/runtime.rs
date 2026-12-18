@@ -1,5 +1,5 @@
 use crate::{
-    admin, admin_ui, auth,
+    admin, auth,
     config::{self, Config, GatewayKey, Provider, ProviderType},
     error::{ApiError, Result as ApiResult},
     gateway_keys,
@@ -78,26 +78,8 @@ fn cors(mut r: Response, requested_headers: Option<&str>) -> Result<Response> {
     Ok(r)
 }
 
-/// Serves the public static page. It never reads D1, KV, or Worker secrets.
-fn admin_ui_page(get: bool) -> Result<Response> {
-    let mut response = if get {
-        Response::from_html(admin_ui::HTML)?
-    } else {
-        Response::ok("Method not allowed")?.with_status(405)
-    };
-    for (name, value) in admin_ui::headers() {
-        response.headers_mut().set(name, value)?;
-    }
-    Ok(response)
-}
-
 pub async fn fetch(req: Request, env: Env) -> Result<Response> {
     let path = req.path();
-    // Public static page: served before the `/admin/` auth branch so it needs no key and
-    // touches no storage, and before the CORS wrapper that would replace its cache headers.
-    if path == admin_ui::PATH {
-        return admin_ui_page(req.method() == Method::Get);
-    }
     let f = protocol(&path);
     let preflight = h(&req, "access-control-request-headers");
     let response = if req.method() == Method::Options {

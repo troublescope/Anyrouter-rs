@@ -1,5 +1,4 @@
 pub mod admin;
-pub mod admin_ui;
 pub mod auth;
 pub mod config;
 pub mod error;

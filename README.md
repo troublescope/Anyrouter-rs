@@ -18,8 +18,7 @@ translates protocols when necessary, and tries ordered fallbacks before output.
 | `GET /v1/models` | Configured models, aliases, combos, capability filters |
 | `POST /v1/webfetch` | Firecrawl scrape |
 | `POST /v1/websearch` | Tavily → Brave → Firecrawl search |
-| `/admin/*` | JSON configuration management, provider test and model discovery |
-| `GET /admin/ui` | Public static admin page for provider and gateway keys; no auth, no D1/KV access on load |
+| `/admin/*` | Authenticated JSON configuration management, provider test and model discovery |
 | `GET /health` | Public liveness check |
 | `GET /agent-setup/:agent` | Public client setup snippets |
 | `GET /skills/anyrouter-webfetch` | Public installable skill text; `/SKILL.md` also works |
@@ -71,7 +70,7 @@ npx wrangler kv key put config --binding CONFIG --remote --path config.local.jso
 ```
 
 For the first deployment, supply `ADMIN_KEY` and the provider secrets your config
-references; to manage gateway client keys from the admin API/UI you do not need
+references; to manage gateway client keys through the admin API you do not need
 to set `GATEWAY_KEY` or run `wrangler secret put` for each client key. If you use
 admin-managed encrypted provider keys, also supply `ENCRYPTION_KEY`. Create a
 protected JSON file outside the project with those values (each value is the
@@ -82,10 +81,10 @@ npm run deploy -- --secrets-file /absolute/path/to/secrets.json
 ```
 
 Alternatively bootstrap with only `ADMIN_KEY` and `ENCRYPTION_KEY` via `wrangler`,
-then create gateway client keys in `/admin/ui` or through
-`POST /admin/gateway-keys`. `GATEWAY_KEY` remains an optional bootstrap/fallback
-secret: when set, its config policy still authenticates; when unset, D1 gateway
-keys alone are sufficient. Later deployments use `npm run deploy`. For rotations,
+then create gateway client keys with `POST /admin/gateway-keys`.
+`GATEWAY_KEY` remains an optional bootstrap/fallback secret: when set, its config
+policy still authenticates; when unset, D1 gateway keys alone are sufficient.
+Later deployments use `npm run deploy`. For rotations,
 use interactive `npx wrangler secret put NAME` (this immediately deploys a new version).
 Optional web tools need `FIRECRAWL_API_KEY`, `TAVILY_API_KEY`, and/or `BRAVE_API_KEY`.
 Firecrawl is required for scraping and for the final search fallback.
@@ -298,7 +297,7 @@ managed independently of KV config and `wrangler secret put`:
   `expires_at` (send `null` to clear expiry).
 - `DELETE /admin/gateway-keys/:id` revokes the key by deleting its row.
 - `POST /admin/gateway-keys/bulk-delete` with `{"ids":[1,2]}` revokes up to
-  100 keys in one request (used by the admin UI's bulk revoke control).
+  100 keys in one request.
 - `POST /admin/gateway-keys/:id/rotate` replaces the hash and returns a new
   plaintext `key` once; the old key stops working immediately on purged isolates.
 
@@ -412,53 +411,27 @@ with D1 access exposes all stored values. Plaintext exists in isolate memory
 and is sent only to the configured upstream; use trusted provider URLs and keep
 `ADMIN_KEY`, D1 access, and Worker deployment access restricted.
 
-## Admin UI
+### JSON admin requests
 
-`GET /admin/ui` serves one static HTML page (a Rust `include_str!` constant, inline
-vanilla JS, no framework, no build step, no third-party asset) for adding,
-listing, enabling/disabling, and deleting provider keys, fetching provider model
-catalogs, enabling/disabling individual models, and for creating,
-listing, toggling, bulk-revoking, and revoking admin-managed gateway client keys.
-Gateway key creation uses a policy dropdown loaded from config, an optional expiry
-field, and a one-time reveal box with a Copy button; the reveal lives only in page
-memory/DOM, is never written to storage or the URL, and is cleared on
-navigation, reload, Lock, or a new create. It has no other features: no usage
-dashboard, no billing.
+All `/admin/*` routes require `ADMIN_KEY` as a bearer token and return JSON. Use
+these routes to manage providers, provider keys, models, configuration, and
+client gateway keys. For example, create a client gateway key and list existing
+keys with:
 
-**Auth model.** The page is public and contains no secrets, so it loads without a
-credential. The operator types `ADMIN_KEY` into a password field; the value lives
-only in page memory (never in a URL, cookie, storage, log, or page text), is sent as
-`Authorization: Bearer …` on each request, and is cleared from the input and from
-memory after submit and on Lock. Because it is memory-only, reloading the page asks
-for the key again. Every call still goes through the normal admin path, so the
-separate admin rate limits cover this page: successful admin requests use
-`admin:all` (600/minute per isolate), while failed admin authentication uses
-`admin:auth-failed` (60/minute per isolate). A wrong or missing key returns `401`
-without disclosing anything. The list
-is loaded once on connect and on an explicit Refresh click; there is no polling.
-Keys are masked server-side (`********` plus the last four characters), so the page
-never receives or shows a full value, including right after adding one.
+```sh
+curl -sS "$BASE_URL/admin/gateway-keys" \
+  -H "Authorization: Bearer $ADMIN_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"label":"client","policy":"main"}'
 
-**Serving and headers.** The route is answered from a compile-time constant before
-the `/admin/` auth branch, so serving it performs no D1 or KV operation; the runtime
-test runs it in an instance with neither binding. It also skips the CORS wrapper, so
-its cache headers survive unchanged:
+curl -sS "$BASE_URL/admin/gateway-keys" \
+  -H "Authorization: Bearer $ADMIN_KEY"
+```
 
-| Header | Value |
-| --- | --- |
-| `Content-Type` | `text/html; charset=utf-8` |
-| `Content-Security-Policy` | `default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` |
-| `X-Frame-Options` | `DENY` |
-| `X-Content-Type-Options` | `nosniff` |
-| `Referrer-Policy` | `no-referrer` |
-| `Cache-Control` | `public, max-age=3600` |
-
-The page references no external URL at all, builds DOM with `textContent` instead of
-`innerHTML`, and every non-GET method on the path returns `405`. Bulk import takes
-one `provider:label:key` per line, posts them one at a time from the browser, and
-reports per-line results without echoing keys; the textarea is cleared once
-submitted. `script-src`/`style-src` still allow inline code because the page is one
-self-contained file; tighten them to a nonce or a same-origin script if you add one.
+The create response returns the gateway key value once; subsequent list
+responses only include key metadata. Revoke keys with
+`DELETE /admin/gateway-keys/:id`; bulk revoke with
+`POST /admin/gateway-keys/bulk-delete`.
 
 ## Web tools and Token Saver
 
@@ -548,7 +521,7 @@ npm run deploy -- --dry-run
 ```
 
 The workerd suite loads compiled WASM with KV, D1, and a mock upstream. It checks auth,
-CORS, the public `/admin/ui` page and its headers, native fields, HTTP/SSE fallback,
+CORS, the authenticated JSON admin API, native fields, HTTP/SSE fallback,
 translation, legacy completions,
 embeddings/images pass-through and gating, combo round-robin, dedicated
 xingchi/jarvis/agentrouter/freepi adapters, malformed upstream handling,
@@ -559,8 +532,7 @@ heartbeat behavior. It requires no live secrets.
 
 This is a backend port of the core gateway flow, not full feature parity with the
 TypeScript reference at `7ae81451ccf7a4c4f33e692a4b854c551540b607`.
-There is no usage or billing dashboard (the only UI is the static provider/gateway
-key page at `/admin/ui`), no D1 usage/billing ledger (D1 stores only encrypted
+There is no usage or billing dashboard, no D1 usage/billing ledger (D1 stores
 provider keys and gateway key hashes), MCP, proxy transport, or
 weighted/fastest/cheapest routing (combo strategies are `ordered` and
 `round_robin` only). Embeddings and images are `openai_compat` pass-through
